@@ -7,6 +7,7 @@ same anchors and quantifiers.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -88,6 +89,47 @@ def geo_to_biosample(gsm: str) -> List[str]:
 def is_gsa(accession: str) -> bool:
     """True if the accession routes to the GSA database (PRJC/SAMC/CRA/CRX/CRR)."""
     return bool(RE_GSA.match(accession))
+
+
+def has_id(text: str, ident: str) -> bool:
+    """True when ``ident`` appears in ``text`` as a whole ID: ``SRX100001`` is in
+    ``SRX100001_1.fastq.gz`` but not in ``SRX1000012``."""
+    return ident in text and re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(ident)}(?![A-Za-z0-9])", text) is not None
+
+
+# What str.splitlines() takes for the end of a line besides "\n".
+_ODD_LINE_ENDS = re.compile("[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def read_table(path) -> str:
+    """The text of a metadata table (or another list from an archive), one row per line.
+
+    Titles typed by submitters hold characters that Python, unlike ``awk``, takes for the
+    end of a line (Word's Shift+Enter is a vertical tab). Such a row was cut in two, and the
+    columns after the title, the download links among them, were lost. They become spaces.
+    Archives send UTF-8, whatever this computer's locale is."""
+    with open(path, encoding="utf-8", errors="replace", newline="") as fh:
+        text = fh.read().lstrip("\ufeff").replace("\r\n", "\n")
+    if "\n" not in text:
+        text = text.replace("\r", "\n")
+    return _ODD_LINE_ENDS.sub(" ", text)
+
+
+def rows_with(text: str, ident: str) -> List[str]:
+    """The lines of a table that belong to ``ident``: those with a cell equal to it,
+    else (free-text cells, comma-separated tables) those that name it as a whole ID."""
+    lines = [ln for ln in text.splitlines() if ident in ln]
+    own = [ln for ln in lines if ident in ln.split("\t")]
+    return own or [ln for ln in lines if has_id(ln, ident)]
+
+
+def csv_fields(line: str) -> List[str]:
+    """The fields of one CSV line, honouring quotes (``"Institute, Academy"`` is one
+    field). A line with an unpaired quote is split at its commas."""
+    if line.count('"') % 2:
+        return line.split(",")
+    return next(csv.reader([line]), [])
 
 
 def _uniq_adjacent(items: List[str]) -> List[str]:

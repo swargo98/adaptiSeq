@@ -4,6 +4,31 @@ Notable changes to adaptiSeq. The newest release is first. Versions 0.1.4 to 0.1
 builds that were never published; their changes are all in 0.1.12 and are listed below under the build that
 made them.
 
+## Unreleased: 56 bug fixes
+`BUGFIX_CHANGELOG.md` in the repository has a section for each bug, with its cause, fix and tests.
+- **Wrong data.** Swapped or duplicated mates no longer pass the md5 check. A merge keeps unpaired reads and no longer mixes
+  in Runs of an Experiment whose ID starts alike. With `-k`, a Run can no longer get the file of a longer Run ID. Two GSA
+  Runs with the same file name no longer overwrite each other: the second is saved as `<CRR>_<name>`. GSA mates are merged
+  by the number in their names, also when GSA lists them in another order.
+- **Damaged files.** A file can no longer end with a hole or cut short after a busy server, a dropped connection, a nearly full
+  disk, damaged resume notes, or two processes that merge the same Experiment. Most of these showed only with `-k`.
+- **Security.** A file name from an archive's table is no longer passed through the shell.
+- **No more endless waiting.** Silent web and FTP servers are given up after a time limit, one damaged file no longer hangs the
+  run, and Ctrl-C works on a full disk.
+- **False success.** These now end in `fail.log` and exit status 1: a failed download with `-k`, a GSA Run without a download
+  link, a metadata table without Runs, and an empty list file. Asking for another format of a finished Run now delivers it.
+  A GSA table that arrives incomplete is fetched again, and a finished Run with a missing FASTQ is noticed.
+- **One problem no longer stops the rest.** A server that does not answer, a full disk, one unavailable Run in a project, or a
+  failed Run before a merge fails only its own part.
+- **Merging (`-e`)** handles Studies with single-end and paired-end Runs, and finishes a merge that was cut short.
+- **Stopping and resuming.** Ctrl-C and `kill` stop the program within seconds and keep the progress of unfinished files. Progress
+  is also saved every 10 seconds.
+- **Less repeated work.** Files are no longer downloaded twice when accessions overlap, when an NCBI link carries a version, or
+  after finished `.fastq.gz` files were moved away. One missing file no longer puts all later files on one connection.
+- **FTP** downloads keep their connections. A normal end of a part used to count as a refusal by the server.
+- **Several processes in one folder** no longer lose lines of the logs or fail on each other's files.
+- List files with a BOM or trailing spaces, and tables with unusual characters in a title, are read correctly.
+
 ## 0.1.16: a converted Run is a success only when its FASTQ is complete
 With `-q`, `-g` or `-e`, a `.sra` Run could be listed in `success.log` with its FASTQ missing, cut short or
 never written, and later runs then skipped it for good.

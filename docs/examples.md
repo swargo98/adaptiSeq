@@ -87,7 +87,7 @@ print(result.success_ids, result.fail_ids, result.failed)
 
 ## 10. Resume an interrupted run
 
-Just re-run the same command. Completed Runs in `success.log` are skipped, and
+Just re-run the same command, also after Ctrl-C or `kill`. Completed Runs in `success.log` are skipped, and
 partially downloaded files (`*.part`/`*.part.meta`) are resumed, not restarted. A Run
 whose conversion was cut short is converted again from its `.sra`; a Run already
 converted for the same options is not. To

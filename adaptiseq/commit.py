@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import shutil
 import socket
@@ -33,6 +34,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional
+
+log = logging.getLogger("adaptiseq.commit")
 
 STATE_DIR = ".adaptiseq"
 MANIFEST_VERSION = 1
@@ -66,9 +69,23 @@ def _fsync_file(path: Path) -> None:
 
 # ---------------------------------------------------------------- lock + staging
 
+def flock(fd: int) -> bool:
+    """Lock an open file for this process, waiting until it is free (released when the file
+    is closed). False where the file system has no locks (Lustre mounted without ``flock``,
+    some network drives): going on without one is right there, since the lock only matters
+    when two adaptiSeq processes share a folder."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return True
+    except OSError as exc:
+        log.debug("no file locks here: %s", exc)
+        return False
+
+
 @contextlib.contextmanager
-def run_lock(workdir: Path, run: str) -> Iterator[None]:
-    """Hold an exclusive lock on ``run`` for this process (blocks until free).
+def run_lock(workdir: Path, run: str) -> Iterator[bool]:
+    """Hold an exclusive lock on ``run`` for this process (blocks until free). Yields
+    False when the file system has no locks (see :func:`flock`).
 
     Two adaptiSeq processes writing into one output directory would otherwise
     convert the same Run at the same time and delete each other's staging.
@@ -76,29 +93,42 @@ def run_lock(workdir: Path, run: str) -> Iterator[None]:
     locks = state_dir(workdir) / "locks"
     locks.mkdir(parents=True, exist_ok=True)
     with open(locks / f"{run}.lock", "a") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        yield flock(fh.fileno())      # closing the file releases the lock
 
 
-def new_staging(workdir: Path, run: str) -> Path:
+def new_staging(workdir: Path, run: str, alone: bool = True) -> Path:
     """Create a fresh, empty staging directory for one attempt at ``run``.
 
     Call under :func:`run_lock`: staging left by earlier attempts at the same Run
-    (a crash, a kill) is removed first, since no one else can be using it.
+    (a crash, a kill) is removed first, since no one else can be using it. That is not
+    known when the lock could not be had (``alone=False``); it is then left.
     """
     # Absolute: tools run with the staging directory as their working directory,
     # and the CLI passes ``-o`` through as given (often a relative path).
     root = state_dir(Path(workdir).resolve()) / "staging"
     root.mkdir(parents=True, exist_ok=True)
-    for old in root.glob(f"{run}.*"):
+    for old in root.glob(f"{run}.*") if alone else ():
         if old.is_dir() and old.name.split(".", 1)[0] == run:
             shutil.rmtree(old, ignore_errors=True)
     path = root / f"{run}.{uuid.uuid4().hex[:12]}"
     path.mkdir()
     return path
+
+
+def clean_staging(workdir: Path) -> None:
+    """Delete the half-converted files of killed runs. :func:`new_staging` does it when the
+    same Run is converted again, which need not happen: its FASTQ may come from ENA the next
+    time, and tens of gigabytes stayed in a hidden folder. A Run whose lock is taken is being
+    converted right now and is left alone."""
+    root = state_dir(workdir) / "staging"
+    for old in (sorted(root.iterdir()) if root.is_dir() else ()):
+        lock = state_dir(workdir) / "locks" / f"{old.name.split('.', 1)[0]}.lock"
+        try:
+            with open(lock, "a") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:        # taken, or no locks on this file system
+            continue
 
 
 def remove_staging(path: Optional[Path]) -> None:

@@ -27,7 +27,9 @@ from typing import Callable, List, Optional, Set, Tuple
 
 from .batch import DownloadTask
 from .console import NullReporter, Reporter, green
+from .engine.classic import stop_transfers
 from .engine.gate import WorkerGate
+from .engine.segmented import stop_workers
 from .engine.throughput import DirGrowthMeter
 from .logs import in_success
 
@@ -183,21 +185,25 @@ class AsperaBatchDownloader:
             asyncio.ensure_future(self._worker(i, queue, gate, failed, progress))
             for i in range(worker_slots)
         ]
-        await queue.join()
-        for w in workers:
-            w.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-
-        repaint.cancel()
-        await asyncio.gather(repaint, return_exceptions=True)
-        progress.draw(meter.last_sample(), self._visible_workers(progress, gate))
-        progress.finish()
-        if controller is not None:
-            controller.stop()
+        try:
+            await queue.join()
+        except asyncio.CancelledError:
+            # Ctrl-C or kill. The program waits for its helper threads before it ends,
+            # and they wait for ascp.
+            stop_transfers()
+            raise
+        finally:
+            if controller is not None:
+                controller.stop()
+            await stop_workers(workers)
+            repaint.cancel()
+            await asyncio.gather(repaint, return_exceptions=True)
+            progress.draw(meter.last_sample(), self._visible_workers(progress, gate))
+            progress.finish()
             if ctrl_task is not None:
                 ctrl_task.cancel()
                 await asyncio.gather(ctrl_task, return_exceptions=True)
-        await meter.stop()
+            await meter.stop()
         self._controller = controller
         self._progress = progress
         self._gate = gate
@@ -247,7 +253,7 @@ class AsperaBatchDownloader:
                 await asyncio.sleep(0.1)
                 continue
             try:
-                if in_success(self.workdir, Path(task.save_path).name):
+                if not task.wanted and in_success(self.workdir, Path(task.save_path).name):
                     progress.inc()
                     self._cap_gate_to_remaining(progress, gate)
                     continue
@@ -268,5 +274,10 @@ class AsperaBatchDownloader:
                         queue.put_nowait(task)
                     else:
                         failed.add(task.save_path)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:      # keep the worker (see BatchDownloader._worker)
+                log.error("unexpected error for %s", task.save_path, exc_info=e)
+                failed.add(task.save_path)
             finally:
                 queue.task_done()

@@ -24,7 +24,7 @@ from typing import Dict, List, Optional
 from . import core
 from . import metadata as _meta
 from . import resolve as _resolve
-from .accession import is_gsa
+from .accession import is_gsa, read_table
 from .ascp_install import install_ascp
 from .console import NullReporter, Reporter
 from .engine import get_engine
@@ -78,7 +78,7 @@ def _log_ids(path: Path) -> List[str]:
     if not path.exists():
         return []
     ids = []
-    for line in path.read_text(errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         parts = line.split("\t")
         if len(parts) >= 2 and parts[1]:
             ids.append(parts[1])
@@ -151,17 +151,12 @@ def _resolve_in(accession: str, opts: Options, workdir: Path) -> List[str]:
     urls: List[str] = []
     if is_gsa(accession):
         csv = _meta.get_gsa_metadata(ctx, accession)
-        lines = csv.read_text(errors="replace").splitlines()
-        crrs = sorted({ln.split(",")[0] for ln in lines[1:] if ln.split(",")[0]})
-        for crr in crrs:
+        for crr in _meta.gsa_runs(read_table(csv)):
             urls.extend(_resolve.resolve_gsa_urls(ctx, crr))
     else:
         tsv = _meta.get_sra_metadata(ctx, accession)
-        lines = tsv.read_text(errors="replace").splitlines()
-        for ln in lines[1:]:
-            run = ln.split("\t")[0]
-            if run:
-                urls.extend(_resolve.resolve_sra_urls(ctx, run))
+        for run in _meta.table_runs(read_table(tsv)) or []:
+            urls.extend(_resolve.resolve_sra_urls(ctx, run))
     return [u for u in urls if u]
 
 

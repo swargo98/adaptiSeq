@@ -24,6 +24,7 @@ classic fallback) lives in :mod:`adaptiseq.engine.seam`.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -38,6 +39,8 @@ log = logging.getLogger("adaptiseq.engine.segmented")
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming chunks (as in the original)
 PUSHBACK_STATUSES = (429, 503)
+# Answers about the moment, not about the file: ask again.
+BUSY_STATUSES = PUSHBACK_STATUSES + (408, 500, 502, 504)
 # A connect refused at the host's connection ceiling waits for a slot this long
 # and this many times before it counts as a failed attempt.
 CEILING_PAUSE_S = 0.5
@@ -63,10 +66,38 @@ SPLIT_POLL_S = 2.0
 # on a few connections before it was queued again.
 RELAUNCH_STALLS = 2
 PROBE_ATTEMPTS = 4
+# While a file downloads, its resume state (.part.meta) is saved this often, so a
+# process that is killed outright (SIGKILL, a node failure, a job at its time limit)
+# loses at most about this much work, not the whole file.
+CHECKPOINT_S = 10.0
 
 
 class ProbeError(Exception):
-    """The range probe got no answer from the server after its retries."""
+    """The range probe got no usable answer from the server after its retries."""
+
+
+def new_session() -> aiohttp.ClientSession:
+    """The HTTP session all downloads share. Files are stored exactly as the archive has
+    them: by default aiohttp asks for compressed answers and unpacks them, so a server that
+    labels ``x.fastq.gz`` with ``Content-Encoding: gzip`` gave us the unpacked text, cut to
+    the size of the packed file."""
+    return aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120),
+        connector=aiohttp.TCPConnector(limit=0),
+        auto_decompress=False,
+        headers={"Accept-Encoding": "identity"},
+    )
+
+
+def write_all(fd: int, data, offset: int) -> None:
+    """``os.pwrite`` that writes everything or raises. On a disk that is just full the call
+    stores what fits and returns that count; the rest was taken as written."""
+    view = memoryview(data)
+    while view:
+        n = os.pwrite(fd, view, offset)
+        if n <= 0:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        view, offset = view[n:], offset + n
 
 
 class AlwaysRun:
@@ -87,9 +118,30 @@ def read_part_meta(meta_path: str) -> Optional[Dict]:
         return None
     try:
         with open(meta_path, "r") as f:
-            return json.load(f)
+            data = json.load(f)
     except Exception:
         return None
+    return data if isinstance(data, dict) else None
+
+
+def completed_of(metadata: Dict, segments: List[Tuple[int, int]]) -> Set[int]:
+    """The finished segments a ``.part.meta`` lists, those that exist."""
+    raw = metadata.get("completed_indices")
+    return {i for i in raw if isinstance(i, int) and 0 <= i < len(segments)} \
+        if isinstance(raw, list) else set()
+
+
+def part_fits(part_path: str, file_size: int, segments: List[Tuple[int, int]],
+              completed: Set[int], partial_offsets: Dict[int, int]) -> bool:
+    """False when ``.part`` is too short to hold what its ``.part.meta`` calls done (or
+    longer than the file): resuming it would leave a hole of zeros in the result."""
+    try:
+        size = os.path.getsize(part_path)
+    except OSError:
+        return False
+    need = max([segments[i][1] + 1 for i in completed] + list(partial_offsets.values()),
+               default=0)
+    return need <= size <= file_size
 
 
 def write_part_meta(
@@ -121,7 +173,80 @@ def write_part_meta(
         json.dump(metadata, f)
         f.flush()
         os.fsync(f.fileno())
-    os.rename(meta_tmp, meta_path)
+    try:
+        os.rename(meta_tmp, meta_path)
+    except FileNotFoundError:
+        pass        # another process that fetches the same file was faster
+
+
+def remove_part(part_path: str, meta_path: str) -> None:
+    """Delete the leftovers of an unfinished try: the finished file is there."""
+    try:
+        os.remove(part_path)
+    except FileNotFoundError:
+        pass
+    remove_part_meta(meta_path)
+
+
+def remove_part_meta(meta_path: str) -> None:
+    """Delete a ``.part.meta``, and the copy a kill may have left half written."""
+    for path in (meta_path, meta_path + ".tmp"):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+async def checkpoint_loop(fd: int, meta_path: str, file_size: int,
+                          snapshot: Callable[[], Tuple[list, Set[int], Dict[int, int]]]) -> None:
+    """Save a running download's resume state every ``CHECKPOINT_S`` until cancelled.
+
+    ``snapshot()`` returns ``(segments, completed, partial_offsets)``. The bytes it
+    describes are flushed to disk before it is written, so a ``.part.meta`` never
+    claims data a power cut could have lost.
+    """
+    sync = getattr(os, "fdatasync", os.fsync)
+    loop = asyncio.get_running_loop()
+    own_fd = os.dup(fd)      # the download may close its own while a flush is running
+    try:
+        while True:
+            await asyncio.sleep(CHECKPOINT_S)
+            segments, completed, partial = snapshot()
+            try:
+                await loop.run_in_executor(None, sync, own_fd)
+                write_part_meta(meta_path, file_size, segments, completed, partial)
+            except OSError as e:     # a full disk stops the download itself, not this
+                log.debug("could not save %s: %s", meta_path, e)
+    finally:
+        os.close(own_fd)
+
+
+def save_part_meta(meta_path: str, file_size: int, segments, completed: Set[int],
+                   partial_offsets: Optional[Dict[int, int]] = None) -> None:
+    """:func:`write_part_meta` at the end of an attempt. It must not raise: on a full disk
+    its error took the place of the Ctrl-C that was being handled, and the program went on.
+    The notes saved before stay, and they are still true."""
+    try:
+        write_part_meta(meta_path, file_size, segments, completed, partial_offsets)
+    except OSError as e:
+        log.warning("could not save %s: %s", meta_path, e)
+
+
+async def stop_workers(workers: List["asyncio.Future"]) -> None:
+    """Cancel the workers of a pool and wait until they have ended. Asked again every few
+    seconds: one that lost the request (an error on its way out) would be waited for
+    without end."""
+    pending = set(workers)
+    while pending:
+        for w in pending:
+            w.cancel()
+        _done, pending = await asyncio.wait(pending, timeout=5)
+
+
+async def stop_task(task: "asyncio.Future") -> None:
+    """Cancel ``task`` and wait until it has ended."""
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 def load_partial_offsets(
@@ -135,7 +260,7 @@ def load_partial_offsets(
         try:
             seg_idx = int(key)
             offset = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if seg_idx in completed or seg_idx < 0 or seg_idx >= len(segments):
             continue
@@ -191,7 +316,7 @@ def plan_from_meta(
         return None
     try:
         plan = [(int(a), int(b)) for a, b in raw]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     # Split segments are appended, so the stored order is not the byte order;
     # the indices must stay as stored (completed_indices refers to them).
@@ -210,7 +335,8 @@ def ensure_free_space(path: str, needed: int, margin: int = 0) -> None:
     except Exception:
         return
     if free < needed + margin:
-        raise OSError(f"Insufficient free space: need {needed + margin}, have {free}")
+        raise OSError(errno.ENOSPC, f"Not enough free disk space: {needed + margin:,} bytes "
+                                    f"needed, {free:,} free")
 
 
 class SegmentedDownloader:
@@ -240,6 +366,8 @@ class SegmentedDownloader:
         # Unused connection budget the batch could give this file (None: never
         # split for spare budget, only to replace a finished segment).
         self.spare_slots = spare_slots
+        # HTTP status of the last range probe the server answered.
+        self.probe_status: Optional[int] = None
         self.splits = 0
         self.relaunches = 0
         self._ends: Dict[int, int] = {}
@@ -271,7 +399,7 @@ class SegmentedDownloader:
         completed: Set[int],
         partial_offsets: Optional[Dict[int, int]] = None,
     ) -> None:
-        write_part_meta(self.meta_path, file_size, segments, completed, partial_offsets)
+        save_part_meta(self.meta_path, file_size, segments, completed, partial_offsets)
 
     def _load_partial_offsets(
         self, metadata: Dict, segments: List[Tuple[int, int]], completed: Set[int]
@@ -289,7 +417,9 @@ class SegmentedDownloader:
         downloaded single-stream for 15 to 30 min each. Now the probe takes a
         per-host slot like a segment, waits at the host's connection ceiling, and
         retries; if it still gets no answer it raises, so the file fails and the
-        batch retries it later instead of degrading it.
+        batch retries it later instead of degrading it. "Busy" answers (503 and the
+        like) are retried too: taken as "no ranges", one of them on a resumed file
+        started it again from its first byte on a single connection.
         """
         headers = {"Range": "bytes=0-0"}
         attempt = 0
@@ -300,6 +430,12 @@ class SegmentedDownloader:
                     async with self.session.get(
                         self.url, headers=headers, allow_redirects=True
                     ) as resp:
+                        self.probe_status = resp.status
+                        if resp.status in PUSHBACK_STATUSES:
+                            await self.host_guard.note_pushback(
+                                self.host, str(resp.status))
+                        if resp.status in BUSY_STATUSES:
+                            raise Exception(f"HTTP {resp.status}")
                         if resp.status == 206:
                             file_size = None
                             content_range = resp.headers.get("Content-Range", "")
@@ -328,7 +464,8 @@ class SegmentedDownloader:
             log.warning("Range probe attempt %s/%s failed for %s: %s", attempt,
                         PROBE_ATTEMPTS, os.path.basename(self.local_path), err)
             if attempt >= PROBE_ATTEMPTS:
-                raise ProbeError(f"no answer to the range probe for {self.url}: {err}")
+                raise ProbeError(
+                    f"no usable answer to the range probe for {self.url}: {err}")
             await asyncio.sleep(2 ** (attempt - 1))
 
     def calculate_segments(self, file_size: int) -> List[Tuple[int, int]]:
@@ -413,7 +550,7 @@ class SegmentedDownloader:
                                 chunk = chunk[:max(0, end + 1 - current_offset)]
                             n = len(chunk)
                             if n:
-                                os.pwrite(fd, chunk, current_offset)
+                                write_all(fd, chunk, current_offset)
                                 current_offset += n
                                 bytes_written += n
                                 progress_offsets[segment_id] = current_offset
@@ -487,26 +624,12 @@ class SegmentedDownloader:
         if os.path.exists(self.local_path):
             if file_size and os.path.getsize(self.local_path) == file_size:
                 log.info("Already complete: %s", os.path.basename(self.local_path))
+                remove_part(self.part_path, self.meta_path)
                 self.on_bytes(file_size)
                 return True, False, 0
 
-        if file_size is None:
-            return await self.download_single_connection(supports_ranges=False)
-
-        existing_size = 0
-        if os.path.exists(self.part_path):
-            existing_size = os.path.getsize(self.part_path)
-            if existing_size > file_size:
-                os.remove(self.part_path)
-                existing_size = 0
-
-        if not supports_ranges:
-            remaining = max(0, file_size - existing_size)
-            return await self.download_single_connection(
-                supports_ranges=False,
-                resume_from=existing_size,
-                expected_remaining_bytes=remaining,
-            )
+        if file_size is None or not supports_ranges:
+            return await self.download_single_connection(file_size)
         return await self.download_segmented(file_size)
 
     async def download_segmented(
@@ -514,13 +637,8 @@ class SegmentedDownloader:
     ) -> Tuple[bool, bool, int]:
         if file_size is None:
             file_size, supports = await self.probe_range_support()
-            if not supports:
-                return await self.download_single_connection(
-                    supports_ranges=False,
-                    expected_remaining_bytes=file_size or 0,
-                )
-            if file_size is None:
-                return await self.download_single_connection(supports_ranges=False)
+            if file_size is None or not supports:
+                return await self.download_single_connection(file_size)
 
         metadata = self.read_metadata()
         segments = plan_from_meta(metadata, file_size) or self.calculate_segments(file_size)
@@ -530,11 +648,19 @@ class SegmentedDownloader:
             if metadata.get("file_size") == file_size and metadata.get(
                 "segments"
             ) == [[s, e] for s, e in segments]:
-                completed = set(metadata.get("completed_indices", []))
+                completed = completed_of(metadata, segments)
                 partial_offsets = self._load_partial_offsets(
                     metadata, segments, completed
                 )
-                if len(completed) < len(segments) and not os.path.exists(self.part_path):
+                if os.path.exists(self.part_path):
+                    if not part_fits(self.part_path, file_size, segments, completed,
+                                     partial_offsets):
+                        log.warning("%s.part does not match its .part.meta; restarting",
+                                    os.path.basename(self.local_path))
+                        os.remove(self.part_path)
+                        remove_part_meta(self.meta_path)
+                        completed, partial_offsets = set(), {}
+                elif len(completed) < len(segments):
                     # resume state without the bytes it describes (e.g. the md5
                     # check deleted a finished file whose .part.meta was left
                     # behind): resuming would write only the unfinished segments
@@ -543,7 +669,7 @@ class SegmentedDownloader:
                         "Stale resume metadata for %s (.part missing); restarting",
                         os.path.basename(self.local_path),
                     )
-                    os.remove(self.meta_path)
+                    remove_part_meta(self.meta_path)
                     completed, partial_offsets = set(), {}
                 log.info(
                     "Resume: %s/%s segments complete for %s",
@@ -568,13 +694,11 @@ class SegmentedDownloader:
         if not remaining_segments:
             if os.path.exists(self.part_path):
                 os.replace(self.part_path, self.local_path)
-                if os.path.exists(self.meta_path):
-                    os.remove(self.meta_path)
+                remove_part_meta(self.meta_path)
                 return True, False, 0
             if os.path.exists(self.local_path):
                 # already finalized on a prior run; the metadata was just stale
-                if os.path.exists(self.meta_path):
-                    os.remove(self.meta_path)
+                remove_part_meta(self.meta_path)
                 return True, False, 0
             # metadata claims completion but neither .part nor the final file
             # exists: it is stale/inconsistent. Discard it and fail cleanly so the
@@ -584,8 +708,7 @@ class SegmentedDownloader:
                 "Stale resume metadata for %s (.part missing); will re-download",
                 os.path.basename(self.local_path),
             )
-            if os.path.exists(self.meta_path):
-                os.remove(self.meta_path)
+            remove_part_meta(self.meta_path)
             return False, False, 0
 
         remaining_bytes = sum((e - s + 1) for _, s, e in remaining_segments)
@@ -605,11 +728,23 @@ class SegmentedDownloader:
         running: Dict["asyncio.Future", int] = {}
         try:
             fd = os.open(self.part_path, os.O_CREAT | os.O_RDWR)
+            if os.fstat(fd).st_size > file_size:      # left by a longer file
+                os.ftruncate(fd, file_size)
             for i, s0, e0 in remaining_segments:
                 running[asyncio.ensure_future(
                     self.download_segment_streaming(i, s0, e0, fd, progress_offsets))] = i
-            results = await self._run_segments(running, segments, remaining_segments,
-                                               progress_offsets, fd)
+            def snapshot():
+                done = set(completed)
+                partial = self._partials(remaining_segments, progress_offsets, done)
+                return [tuple(s) for s in segments], done, partial
+
+            saver = asyncio.ensure_future(
+                checkpoint_loop(fd, self.meta_path, file_size, snapshot))
+            try:
+                results = await self._run_segments(running, segments, remaining_segments,
+                                                   progress_offsets, fd)
+            finally:
+                await stop_task(saver)
 
             paused = any(isinstance(r, asyncio.CancelledError) for r in results)
             errors = [
@@ -632,9 +767,14 @@ class SegmentedDownloader:
                 os.close(fd)
                 fd = None
                 if os.path.exists(self.part_path):
+                    if os.path.getsize(self.part_path) != file_size:
+                        log.error("%s.part has the wrong size; will start again",
+                                  os.path.basename(self.local_path))
+                        os.remove(self.part_path)
+                        remove_part_meta(self.meta_path)
+                        return False, False, num_connections
                     os.replace(self.part_path, self.local_path)
-                    if os.path.exists(self.meta_path):
-                        os.remove(self.meta_path)
+                    remove_part_meta(self.meta_path)
                     log.info("Completed %s", os.path.basename(self.local_path))
                     return True, False, num_connections
                 # All segments report complete but the .part file is gone —
@@ -645,9 +785,11 @@ class SegmentedDownloader:
                     "%s: segments complete but .part missing; will retry",
                     os.path.basename(self.local_path),
                 )
-                if os.path.exists(self.meta_path):
-                    os.remove(self.meta_path)
-                return False, False, num_connections
+                remove_part_meta(self.meta_path)
+                # (or another process fetching the same file was faster)
+                done = (os.path.exists(self.local_path)
+                        and os.path.getsize(self.local_path) == file_size)
+                return done, False, num_connections
 
             self.write_metadata(file_size, segments, completed, latest)
             if errors:
@@ -662,7 +804,9 @@ class SegmentedDownloader:
             await asyncio.gather(*running, return_exceptions=True)
             latest = self._partials(remaining_segments, progress_offsets, completed)
             self.write_metadata(file_size, segments, completed, latest)
-            return False, True, num_connections
+            # Cancelled from outside (Ctrl-C). Reporting an ordinary failure here
+            # made the worker queue the file again, and the program never stopped.
+            raise
         except Exception as e:
             latest = self._partials(remaining_segments, progress_offsets, completed)
             self.write_metadata(file_size, segments, completed, latest)
@@ -784,72 +928,54 @@ class SegmentedDownloader:
         return out
 
     async def download_single_connection(
-        self,
-        supports_ranges: bool = True,
-        resume_from: int = 0,
-        expected_remaining_bytes: int = 0,
+        self, total: Optional[int] = None
     ) -> Tuple[bool, bool, int]:
-        if expected_remaining_bytes:
-            self._ensure_free_space(expected_remaining_bytes)
+        """The whole file in one GET, from its first byte (the server has no ranges).
+        ``total``: the file's size, when the probe learned it."""
+        if total:
+            self._ensure_free_space(total)
         for attempt in range(self.max_retries):
+            fd = None
             try:
-                headers = {}
-                if resume_from > 0 and supports_ranges:
-                    headers["Range"] = f"bytes={resume_from}-"
                 os.makedirs(os.path.dirname(self.part_path) or ".", exist_ok=True)
                 async with self.host_guard.connection(self.host):
-                    async with self.session.get(self.url, headers=headers) as resp:
+                    async with self.session.get(self.url) as resp:
                         if resp.status in PUSHBACK_STATUSES:
                             await self.host_guard.note_pushback(
                                 self.host, str(resp.status)
                             )
                             raise Exception(f"Host pushback: HTTP {resp.status}")
-                        if resume_from > 0 and supports_ranges:
-                            if resp.status == 206:
-                                initial_offset = resume_from
-                            elif resp.status == 200:
-                                initial_offset = 0
-                                if os.path.exists(self.part_path):
-                                    os.remove(self.part_path)
-                            else:
-                                raise Exception(f"Unexpected status {resp.status}")
-                        else:
-                            if resp.status != 200:
-                                raise Exception(f"Expected 200 OK, got {resp.status}")
-                            initial_offset = 0
+                        if resp.status != 200:
+                            raise Exception(f"Expected 200 OK, got {resp.status}")
                         await self.host_guard.note_success(self.host)
 
-                        fd = None
-                        current_offset = initial_offset
-                        try:
-                            flags = os.O_CREAT | os.O_RDWR
-                            if initial_offset == 0:
-                                # whole file from the start: nothing of an older
-                                # .part may survive past the new end
-                                flags |= os.O_TRUNC
-                            fd = os.open(self.part_path, flags)
-                            os.lseek(fd, initial_offset, os.SEEK_SET)
-                            async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
-                                if not self.pause.should_continue():
-                                    raise asyncio.CancelledError("paused")
-                                if self.rate is not None:
-                                    await self.rate.acquire(len(chunk))
-                                os.write(fd, chunk)
-                                current_offset += len(chunk)
-                                self.on_bytes(len(chunk))
-                            os.close(fd)
-                            fd = None
-                            os.rename(self.part_path, self.local_path)
-                            # the segmented attempt that may have run before
-                            # this one left its resume state; it is now stale
-                            if os.path.exists(self.meta_path):
-                                os.remove(self.meta_path)
-                            log.info("Completed %s", os.path.basename(self.local_path))
-                            return True, False, 1
-                        finally:
-                            if fd is not None:
-                                os.close(fd)
-            except asyncio.CancelledError:
+                        # Resume notes of an earlier segmented try describe bytes that
+                        # are overwritten from here on.
+                        remove_part_meta(self.meta_path)
+                        offset = 0
+                        # Not O_TRUNC: another process may be writing the same file.
+                        fd = os.open(self.part_path, os.O_CREAT | os.O_RDWR)
+                        async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
+                            if not self.pause.should_continue():
+                                raise asyncio.CancelledError("paused")
+                            if self.rate is not None:
+                                await self.rate.acquire(len(chunk))
+                            write_all(fd, chunk, offset)
+                            offset += len(chunk)
+                            self.on_bytes(len(chunk))
+                        # An answer without Content-Length that is cut looks finished.
+                        if total is not None and offset != total:
+                            raise Exception(f"Incomplete: got {offset} of {total} bytes")
+                        os.ftruncate(fd, offset)      # drop what an older .part had beyond
+                os.close(fd)
+                fd = None
+                if os.path.exists(self.part_path) or not os.path.exists(self.local_path):
+                    os.replace(self.part_path, self.local_path)
+                log.info("Completed %s", os.path.basename(self.local_path))
+                return True, False, 1
+            except asyncio.CancelledError as e:
+                if e.args != ("paused",):
+                    raise      # Ctrl-C, not the pause token above
                 return False, True, 1
             except Exception as e:
                 log.warning(
@@ -861,6 +987,9 @@ class SegmentedDownloader:
                 else:
                     log.error("Failed %s: %s", os.path.basename(self.local_path), e)
                     return False, False, 1
+            finally:
+                if fd is not None:
+                    os.close(fd)
         return False, False, 1
 
     async def download(self) -> bool:

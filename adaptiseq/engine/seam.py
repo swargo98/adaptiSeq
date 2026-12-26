@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 from urllib.parse import urlparse
@@ -28,9 +29,12 @@ from ..console import green
 from .classic import ClassicEngine
 from .ftp import FtpSegmentedDownloader, parse_ftp_url, probe_ftp
 from .ratelimit import HostGuard, TokenBucket, host_of
-from .segmented import ProbeError, SegmentedDownloader
+from .segmented import ProbeError, SegmentedDownloader, new_session
 
 log = logging.getLogger("adaptiseq.engine.seam")
+
+# How long a transport chosen because HTTPS did not answer is kept for the host.
+NO_ANSWER_KEEP_S = 60.0
 
 
 def _to_https(url: str) -> str:
@@ -54,13 +58,22 @@ class SegmentedEngine:
         self.reporter = reporter or NullReporter()
         self._classic = ClassicEngine(options, workdir, reporter)
         # Per-host transport verdict cache (plain data, safe across event loops).
-        self._verdict: Dict[str, Tuple[str, str]] = {}
+        self._verdict: Dict[str, str] = {}
+        # Hosts whose verdict is provisional: host -> monotonic time it expires.
+        self._verdict_until: Dict[str, float] = {}
 
     # --- the seam ---------------------------------------------------------------
     def fetch(self, url: str, save_path: str) -> bool:
         from .._async import run_sync
 
-        return run_sync(self._fetch_one(url, save_path))
+        try:
+            return run_sync(self._fetch_one(url, save_path))
+        except ProbeError as e:
+            # The host gave no answer (refused, reset, timed out). That fails this
+            # file, as in the batch pool: the caller verifies what is on disk and
+            # retries. Raised from here, it stopped the whole list (0.1.12 to 0.1.16).
+            log.warning("download failed for %s: %s", save_path, e)
+            return False
 
     def fetch_aspera(self, link: str, db: str, save_path: Optional[str] = None) -> bool:
         # Aspera is unchanged in Part 2 — delegate straight to the classic ascp path.
@@ -70,9 +83,7 @@ class SegmentedEngine:
         """Part 2 sequential seam: own session, guard, and rate per call."""
         guard = HostGuard(self.options.max_conns_per_host)
         rate = TokenBucket(self.options.speed * 1024 * 1024)
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
-        connector = aiohttp.TCPConnector(limit=0)
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        async with new_session() as session:
             # A file fetched on its own (the per-Run retry after the batch, GSA
             # and SRA single runs) has the per-host budget to itself, so it may
             # split onto spare connections like a batch file once the queue is
@@ -157,9 +168,19 @@ class SegmentedEngine:
         # effective URL, which must be derived per-file: caching a full URL would
         # make every file on a host download the first file's bytes).
         kind = self._verdict.get(host)
+        if kind is not None and time.monotonic() >= self._verdict_until.get(host, float("inf")):
+            kind = None      # provisional, and expired
         if kind is None:
-            kind = await self._probe_ftp_kind(url, session, guard)
-            self._verdict[host] = kind
+            kind, keep_s = await self._probe_transport(url, session, guard)
+            # Only an answer that says something about the host is kept. A 404 or a
+            # 503 for the first file used to put every later file of the run on one
+            # connection.
+            if keep_s is None:
+                self._verdict[host] = kind
+                self._verdict_until.pop(host, None)
+            elif keep_s > 0 and (host not in self._verdict or host in self._verdict_until):
+                self._verdict[host] = kind
+                self._verdict_until[host] = time.monotonic() + keep_s
         return (kind, self._eff_url(url, kind))
 
     @staticmethod
@@ -173,38 +194,60 @@ class SegmentedEngine:
         self, url: str, session: aiohttp.ClientSession,
         guard: Optional[HostGuard] = None,
     ) -> str:
-        """Section 5.1 decision order: HTTPS mirror > segmented FTP > single >
-        classic. Returns the transport *kind* only (host-level, URL-independent)."""
+        """The transport *kind* for this file (see :meth:`_probe_transport`)."""
+        return (await self._probe_transport(url, session, guard))[0]
+
+    async def _probe_transport(
+        self, url: str, session: aiohttp.ClientSession,
+        guard: Optional[HostGuard] = None,
+    ) -> Tuple[str, Optional[float]]:
+        """Section 5.1 decision order: HTTPS mirror > segmented FTP > single.
+
+        Returns ``(kind, keep_s)``. ``kind`` is URL-independent; ``keep_s`` says how
+        long it holds for the host's other files: ``None`` = for the whole run (the
+        host answered with or without ranges), ``0`` = this file only (an HTTP error
+        is about the file or the moment, not the host), else seconds.
+        """
         https_url = _to_https(url)
         # 1. HTTPS mirror range-capable?
         probe = SegmentedDownloader(session, https_url, "/dev/null", host_guard=guard)
+        answered = True
         try:
             size, supports = await probe.probe_range_support()
         except ProbeError:
-            # no HTTPS answer at all, even after retries: try FTP, as before
-            size, supports = None, False
+            # no HTTPS answer, or only "busy", even after retries: try FTP, as before
+            size, supports, answered = None, False, probe.probe_status is not None
         if supports:
-            return "http-seg"
+            return "http-seg", None
+        http_error = answered and probe.probe_status not in (None, 200, 206)
 
         # 2. Native FTP with REST + concurrency?
         host, port, path = parse_ftp_url(url)
         ftp_size, rest_ok, conc_ok = await probe_ftp(host, port, path)
+        if http_error:
+            ftp_keep: Optional[float] = 0.0
+        else:
+            ftp_keep = None if answered else NO_ANSWER_KEEP_S
         if rest_ok and conc_ok:
-            return "ftp-seg"
+            return "ftp-seg", ftp_keep
 
         # 3. Single-stream, but still inside the async engine so the file stays in
         #    the adaptive batch pool (multi-worker, one connection per file). Part 4:
         #    auto transport NEVER falls back to classic — classic (wget/axel/aspera)
         #    is opt-in only via `--engine classic`.
         if size is not None:
-            return "http-single"
+            return "http-single", None
         if ftp_size:
-            return "ftp-single"
+            return "ftp-single", ftp_keep
+        if http_error:
+            # The host does answer over HTTPS. Let the segmented downloader probe
+            # again: it splits the file if ranges work now, and fails it if not.
+            return "http-seg", 0.0
 
         # 4. Last resort: HTTPS single-stream. If even that cannot serve the file,
         #    it is recorded as failed (fail.log) rather than silently dropping to a
         #    different transport. Use `--engine classic` for hosts only wget can reach.
-        return "http-single"
+        return "http-single", (None if answered else 0.0)
 
     def _log_transport(self, url: str, kind: str, eff_url: str) -> None:
         reasons = {

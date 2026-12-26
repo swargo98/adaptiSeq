@@ -82,6 +82,10 @@ class Options:
             raise ValueError(f"Invalid engine: {self.engine}")
         if self.parallel < 0:
             raise ValueError(f"Invalid parallel: {self.parallel}")
+        if self.threads < 1:
+            raise ValueError(f"Invalid threads: {self.threads}")
+        if self.segment_size < 1:
+            raise ValueError(f"Invalid segment_size: {self.segment_size}")
         if self.speed <= 0:
             raise ValueError(f"Invalid speed: {self.speed}")
         if self.max_segments < 1:
@@ -102,7 +106,7 @@ class Options:
             raise ValueError(f"Invalid max_conns_per_host: {self.max_conns_per_host}")
         if self.probe_window < 2:
             raise ValueError(f"Invalid probe_window: {self.probe_window}")
-        if self.cc_penalty < 1.0:
+        if not 1.0 <= self.cc_penalty < float("inf"):      # (refuses NaN too)
             raise ValueError(f"Invalid cc_penalty: {self.cc_penalty}")
         if self.controller is not None and self.controller not in CONTROLLERS:
             raise ValueError(f"Invalid controller: {self.controller}")
@@ -158,8 +162,25 @@ class RunContext:
     # The per-Run check reuses a digest only while the file is unchanged.
     verified_md5: dict = field(default_factory=dict)
 
+    # Files the parallel phase gave up on, and the Runs/files this invocation put in
+    # fail.log. A file of either kind may be on disk but incomplete (classic wget and
+    # ascp write to the final name), so its presence alone proves nothing.
+    batch_failed: set = field(default_factory=set)
+    failed_ids: set = field(default_factory=set)
+
     def __post_init__(self) -> None:
         self.database = self.options.database
+
+    def record_failure(self, token: str) -> None:
+        """Put ``token`` (a Run or a file name) in fail.log and fail this invocation."""
+        from .logs import mark_fail
+
+        self.failed = True
+        self.failed_ids.add(token)
+        try:
+            mark_fail(self.workdir, token)
+        except OSError as exc:      # a full disk: still go on, and still exit 1
+            self.reporter.error(f"could not write {token} to fail.log: {exc}")
 
     def path(self, name: str) -> Path:
         """Resolve a filename relative to the working directory."""
@@ -175,28 +196,51 @@ class RunContext:
 def load_accessions(value: str) -> list:
     """Expand an ``-i`` value into a list of accessions.
 
-    A single accession passes through unchanged; a path to an existing file is
-    read one accession per line (blank lines dropped, trailing ``\\r`` stripped).
+    A single accession passes through; a path to an existing file is read one
+    accession per line. Blank lines and the spaces around an accession are dropped,
+    and so is the byte-order mark that Windows editors may put at the start.
     Shared by the CLI and the library ``fetch`` so both treat a file of
     accessions identically (NOTES.md divergence #3).
     """
+    from .errors import AdaptiSeqError
+
     path = Path(value)
-    if path.is_file():
-        text = path.read_text(errors="replace")
-        return [line.rstrip("\r") for line in text.splitlines() if line.strip() != ""]
-    return [value]
+    try:
+        is_file = path.is_file()
+    except OSError:          # too long for a file name: not a file, then
+        is_file = False
+    if is_file:
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise AdaptiSeqError(f"{value} cannot be read: {exc.strerror}",
+                                 "Please check the permissions of the file") from exc
+        utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
+        text = data.decode("utf-16" if utf16 else "utf-8-sig", errors="replace")
+        found = [line.strip() for line in text.splitlines() if line.strip()]
+        if not found:
+            # An empty list used to end with exit code 0, like a finished download.
+            raise AdaptiSeqError(f"{value} lists no accession",
+                                 "Please put one accession on each line of the file")
+        return found
+    return [value.strip()]
 
 
 def resolve_output_dir(output: Optional[str]) -> Path:
     """Mirror the ``-o`` handling: create if missing, must be writable, cd into it."""
     if output is None:
         return Path.cwd()
-    out = Path(output)
-    if not out.is_dir():
-        out.mkdir(parents=True, exist_ok=True)
-    if not os.access(out, os.W_OK):
-        from .errors import AdaptiSeqError
+    from .errors import AdaptiSeqError
 
+    out = Path(output)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise AdaptiSeqError(
+            f"The output directory {output} cannot be made: {exc.strerror}",
+            "Please choose another directory for the -o option",
+        ) from exc
+    if not os.access(out, os.W_OK):
         raise AdaptiSeqError(
             "The output directory is not writable",
             "Please check the write permission of the output directory",

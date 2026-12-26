@@ -21,9 +21,10 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import commit
+from .accession import read_table
 from .console import bright_red, green
 from .errors import ConvertError
-from .logs import in_success, mark_fail, mark_success, remove_from_success
+from .logs import log_success, remove_from_success
 from .options import RunContext
 
 # The same flags as before (-S is --split-files).
@@ -100,7 +101,7 @@ def _run_row(ctx: RunContext, srr: str) -> Dict[str, str]:
     keyed by column name; empty when there is no table or no row."""
     tsv = ctx.metadata_tsv()
     try:
-        lines = tsv.read_text(errors="replace").splitlines()
+        lines = read_table(tsv).splitlines()
     except OSError:
         return {}
     if not lines:
@@ -216,8 +217,8 @@ def maybe_convert(ctx: RunContext, srr: str, *, record_success: bool = True) -> 
         reporter.info(
             f"{green('Note')}: {srr} has already been converted, skip conversion"
         )
-        if record_success and not in_success(ctx.workdir, srr):
-            mark_success(ctx.workdir, srr)
+        if record_success:
+            log_success(ctx.workdir, srr)
         return True
 
     if commit.read_manifest(ctx.workdir, srr) is None:
@@ -232,8 +233,8 @@ def maybe_convert(ctx: RunContext, srr: str, *, record_success: bool = True) -> 
                 f"{green('Note')}: {srr} was converted by an earlier run and its files are "
                 f"complete ({', '.join(adopted)}), skip conversion"
             )
-            if record_success and not in_success(ctx.workdir, srr):
-                mark_success(ctx.workdir, srr)
+            if record_success:
+                log_success(ctx.workdir, srr)
             return True
 
     # We are about to actually convert a .sra file. fasterq-dump is only needed
@@ -247,8 +248,13 @@ def maybe_convert(ctx: RunContext, srr: str, *, record_success: bool = True) -> 
     if opts.gzip:
         check_software("pigz", "pigz")
 
-    with commit.run_lock(ctx.workdir, srr):
-        staging = commit.new_staging(ctx.workdir, srr)
+    with commit.run_lock(ctx.workdir, srr) as alone:
+        if commit.is_committed(ctx.workdir, srr, want):
+            # another process converted it while this one waited for the lock
+            if record_success:
+                log_success(ctx.workdir, srr)
+            return True
+        staging = commit.new_staging(ctx.workdir, srr, alone)
         try:
             files = _convert_in(ctx, srr, sra_file, staging)
             record = {
@@ -267,15 +273,14 @@ def maybe_convert(ctx: RunContext, srr: str, *, record_success: bool = True) -> 
                 bright_red(f"{srr} conversion failed: {exc.message}, save Run ID in fail.log")
             )
             remove_from_success(ctx.workdir, srr)
-            mark_fail(ctx.workdir, srr)
-            ctx.failed = True
+            ctx.record_failure(srr)
             return False
         finally:
             commit.remove_staging(staging)
 
     reporter.info(f"{green('Note')}: {srr} converted: {', '.join(files)}")
-    if record_success and not in_success(ctx.workdir, srr):
-        mark_success(ctx.workdir, srr)
+    if record_success:
+        log_success(ctx.workdir, srr)
     return True
 
 

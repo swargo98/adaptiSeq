@@ -24,26 +24,28 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional, Set, Tuple
 
-import aiohttp
-
 from . import metadata as _meta
 # Import the resolver helpers from the submodule directly: the package attribute
 # `adaptiseq.resolve` is the public API *function*, which shadows the submodule.
 from .resolve import resolve_gsa_urls, resolve_sra_urls
-from .accession import is_gsa
+from .accession import is_gsa, read_table
 from .console import NullReporter, Reporter, bright_yellow, green
 from .engine.gate import WorkerGate
 from .engine.optimize import EXIT_SIGNAL, gradient_opt_fast
 from .engine.ratelimit import HostGuard, TokenBucket, host_of
+from .engine.segmented import new_session, stop_workers
 from .engine.throughput import ThroughputMeter
+from .errors import DownloadError
 from .integrity import fastq_md5s, md5sum, sra_md5s
 from .logs import in_success
 from .options import KNEE_POOL, Options, RunContext, controller_mode
+from .outputs import gsa_save_name, run_done
 from .ratelimits import EndpointLimiters, set_active
 
 log = logging.getLogger("adaptiseq.batch")
@@ -58,6 +60,9 @@ class DownloadTask:
     aspera_db: Optional[str] = None   # "ENA"/"GSA" when this task is an ascp link
     md5: Optional[str] = None         # ENA's fastq_md5, checked as soon as the file lands
     progress_passes: int = 0          # failed passes that still moved the resume point
+    run: str = ""                     # the Run the file belongs to (SRA/ENA tasks)
+    # Needed although success.log lists its Run (another format was fetched before).
+    wanted: bool = False
 
 
 MAX_PROGRESS_PASSES = 20
@@ -80,7 +85,7 @@ def _resume_progress(path: Path) -> int:
             if 0 <= i < len(segs) and i not in done:
                 total += max(0, int(off) - segs[i][0])
         return total
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return 0
 
 
@@ -707,6 +712,7 @@ class BatchDownloader:
         self.verified: dict = {}
         self.md5_mismatches = 0
         self._in_flight = 0   # files being fetched right now
+        self._stopping = threading.Event()   # set at the end: gives up a running hash
 
     async def run(self, tasks: List[DownloadTask]) -> Set[str]:
         """Download all ``tasks``; return the set of save_paths that ultimately
@@ -753,31 +759,33 @@ class BatchDownloader:
             ctrl_task = asyncio.ensure_future(controller.run())
         repaint_task = asyncio.ensure_future(self._repaint(progress, meter, gate))
 
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
-        connector = aiohttp.TCPConnector(limit=0)
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            workers = [
-                asyncio.ensure_future(
-                    self._worker(i, queue, session, gate, meter, guard, rate,
-                                 failed, progress)
-                )
-                for i in range(worker_slots)
-            ]
-            await queue.join()
-            for w in workers:
-                w.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-
-        repaint_task.cancel()
-        await asyncio.gather(repaint_task, return_exceptions=True)
-        progress.draw(meter.last_sample(), self._visible_workers(progress, gate))
-        progress.finish()
-        if controller is not None:
-            controller.stop()
-            if ctrl_task is not None:
-                ctrl_task.cancel()
-                await asyncio.gather(ctrl_task, return_exceptions=True)
-        await meter.stop()
+        # The clean-up is in ``finally`` for Ctrl-C, which cancels this coroutine: the
+        # workers must stop, and save what they have, while their session still exists.
+        try:
+            async with new_session() as session:
+                workers = [
+                    asyncio.ensure_future(
+                        self._worker(i, queue, session, gate, meter, guard, rate,
+                                     failed, progress)
+                    )
+                    for i in range(worker_slots)
+                ]
+                try:
+                    await queue.join()
+                finally:
+                    self._stopping.set()
+                    await stop_workers(workers)
+        finally:
+            repaint_task.cancel()
+            await asyncio.gather(repaint_task, return_exceptions=True)
+            progress.draw(meter.last_sample(), self._visible_workers(progress, gate))
+            progress.finish()
+            if controller is not None:
+                controller.stop()
+                if ctrl_task is not None:
+                    ctrl_task.cancel()
+                    await asyncio.gather(ctrl_task, return_exceptions=True)
+            await meter.stop()
         self._controller = controller  # exposed for tests / trajectory logging
         self._progress = progress
         self._gate = gate
@@ -818,7 +826,7 @@ class BatchDownloader:
     async def _worker(self, i, queue, session, gate, meter, guard, rate, failed,
                       progress=None):
         token = gate.token(i)
-        while True:
+        while not self._stopping.is_set():
             # Gate at the file-pickup boundary (NOTES §P3.5): an idle worker waits
             # here until its slot is active, then downloads one file to completion.
             # We deliberately do NOT cancel an in-flight download when the gate
@@ -835,7 +843,7 @@ class BatchDownloader:
                 continue
             try:
                 # Skip files already recorded as downloaded (Part 1 semantics).
-                if in_success(self.workdir, Path(task.save_path).name):
+                if not task.wanted and in_success(self.workdir, Path(task.save_path).name):
                     if progress is not None:
                         progress.inc()
                         self._cap_gate_to_remaining(progress, gate)
@@ -880,6 +888,13 @@ class BatchDownloader:
                     else:
                         log.error("failed after retries: %s", task.save_path)
                         failed.add(task.save_path)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                # Nothing should get here. But a worker that dies takes its place in the
+                # pool with it, and with no worker left the run waited for ever.
+                log.error("unexpected error for %s", task.save_path, exc_info=e)
+                failed.add(task.save_path)
             finally:
                 queue.task_done()
 
@@ -930,7 +945,7 @@ class BatchDownloader:
         path = self.workdir / task.save_path
         loop = asyncio.get_event_loop()
         try:
-            digest = await loop.run_in_executor(None, md5sum, path)
+            digest = await loop.run_in_executor(None, md5sum, path, self._stopping.is_set)
         except OSError as e:
             log.warning("could not hash %s: %s", task.save_path, e)
             return False
@@ -958,26 +973,25 @@ class BatchDownloader:
 
 def _save_name_for(url: str, run: str) -> str:
     """Mirror Part 1's save names: fastq.gz keeps its basename; an .sra file is
-    saved under the run id; GSA files keep their basename."""
+    saved under the run id, also when NCBI's link carries a version
+    (``.../SRR100001.1``, ``.../SRR100001.lite.1``)."""
     base = url.rsplit("/", 1)[-1]
-    if ".fastq.gz" in url or url.endswith(".gz") or "." in base and not base.isalnum():
-        return base
-    return run
+    return base if base.endswith(".gz") else run
 
 
 def _gsa_md5_map(ctx: RunContext, csv_text: str) -> dict:
-    """ENA-style md5 map for a GSA project, from its ``md5sum.txt`` (fetched into
+    """The md5 index (:func:`integrity.gsa_md5_index`) of a GSA table's projects, from
+    each ``md5sum.txt`` (fetched into
     the work dir, where the per-Run check would fetch it anyway). Empty on any
     failure: the per-Run check still verifies."""
-    from .integrity import ensure_gsa_md5, gsa_md5s
+    from .integrity import gsa_md5_index, gsa_md5_text
     import re as _re
 
     out: dict = {}
     for cra in sorted(set(_re.findall(r"CRA[0-9]+", csv_text))):
         try:
-            p = ensure_gsa_md5(ctx, cra)
-            if p.is_file():
-                out.update(gsa_md5s(p.read_text(errors="replace")))
+            for name, entries in gsa_md5_index(gsa_md5_text(ctx, cra)).items():
+                out.setdefault(name, []).extend(entries)
         except Exception as e:
             log.warning("no md5 list for %s: %s", cra, e)
     return out
@@ -992,44 +1006,77 @@ def _resolve_one(accession: str, options: Options, workdir: Path) -> List[Downlo
     ctx.accession = accession
     ctx.database = options.database
     tasks: List[DownloadTask] = []
+    from .integrity import gsa_md5_of
+
     try:
         if is_gsa(accession):
             csv = ctx.metadata_csv(accession)
             if not (csv.exists() and _meta.gsa_csv_has_rows(csv)):
                 csv = _meta.get_gsa_metadata(ctx, accession)
-            csv_text = csv.read_text(errors="replace")
-            lines = csv_text.splitlines()
-            crrs = sorted({ln.split(",")[0] for ln in lines[1:] if ln.split(",")[0]})
+            csv_text = read_table(csv)
+            crrs = _meta.gsa_runs(csv_text)
             md5s = {} if options.skip_md5 else _gsa_md5_map(ctx, csv_text)
             for crr in crrs:
                 for url in resolve_gsa_urls(ctx, crr):
                     name = url.rsplit("/", 1)[-1]
-                    tasks.append(DownloadTask(url, name, accession, md5=md5s.get(name)))
+                    tasks.append(DownloadTask(
+                        url, gsa_save_name(workdir, crr, name), accession,
+                        md5=gsa_md5_of(md5s, name, crr) or None))
         else:
             tsv = ctx.metadata_tsv(accession)
-            if (not (tsv.exists() and tsv.stat().st_size > 0) or _meta.has_ena_error(tsv)
-                    or (options.no_sra_fallback and not _meta.is_ena_tsv(tsv))):
+            if not _meta.sra_table_usable(tsv, options.no_sra_fallback):
                 tsv = _meta.get_sra_metadata(ctx, accession)
-            tsv_text = tsv.read_text(errors="replace")
+            tsv_text = read_table(tsv)
             md5s = {} if options.skip_md5 else fastq_md5s(tsv_text)
             # ENA's md5 for a .sra fetched from ENA (never for an NCBI download,
             # which is a different object), so a bad .sra is fetched again here,
             # in parallel, instead of failing vdb-validate later, one Run at a time.
             sra = {} if options.skip_md5 or ctx.database == "sra" else sra_md5s(tsv_text)
-            for ln in tsv_text.splitlines()[1:]:
-                run = ln.split("\t")[0]
-                if not run:
+            unavailable: Optional[DownloadError] = None
+            for run in dict.fromkeys(_meta.table_runs(tsv_text) or []):
+                try:
+                    urls = resolve_sra_urls(ctx, run)
+                except DownloadError as e:
+                    # One Run of a project that has no file must not cost the others
+                    # their place in the pool; the per-Run loop reports it.
+                    log.warning("%s: %s", run, e.message)
+                    unavailable = e
                     continue
-                for url in resolve_sra_urls(ctx, run):
+                for url in urls:
                     name = _save_name_for(url, run)
                     md5 = md5s.get(name)
                     if md5 is None and name == run and run in sra and "ebi.ac.uk/" in url:
                         md5 = sra[run][0]
-                    tasks.append(DownloadTask(url, name, accession, md5=md5))
+                    tasks.append(DownloadTask(url, name, accession, md5=md5, run=run))
+            if unavailable is not None and not tasks:
+                raise unavailable
     except Exception as e:
         log.error("resolution failed for %s: %s", accession, e)
         raise
     return tasks
+
+
+def _still_needed(tasks: List[DownloadTask], options: Options, workdir: Path) -> List[DownloadTask]:
+    """The tasks whose files ``success.log`` does not already account for.
+
+    A ``.fastq.gz`` Run is listed there by its Run ID, not by its file names, so asking for
+    the names (as before) never matched, and files the user had moved away were fetched
+    again on every re-run."""
+    from .integrity import _gzip_fastq_files
+
+    ctx = RunContext(options=options, reporter=NullReporter(), workdir=workdir)
+    done = set()
+    for run, ctx.accession in {t.run: t.accession for t in tasks if t.run}.items():
+        if run_done(workdir, options, run, lambda: _gzip_fastq_files(ctx, run)):
+            done.add(run)
+    out = []
+    for t in tasks:
+        listed = in_success(workdir, Path(t.save_path).name)
+        if t.run in done or (listed and t.save_path != t.run):
+            continue
+        t.wanted = listed        # its Run is listed, but for another format
+        out.append(t)
+    return out
 
 
 def resolve_all(
@@ -1048,6 +1095,7 @@ def resolve_all(
     downloads only after the whole batch has resolved."""
     workdir = Path(workdir)
     all_tasks: List[DownloadTask] = []
+    planned: Set[str] = set()       # one task per file: accessions of a list can overlap
     unresolved: List[str] = []
     limiters = EndpointLimiters()
     set_active(limiters)
@@ -1063,9 +1111,12 @@ def resolve_all(
                 except Exception:
                     unresolved.append(acc)
                     continue
+                if skip_in_success:
+                    tasks = _still_needed(tasks, options, workdir)
                 for t in tasks:
-                    if skip_in_success and in_success(workdir, Path(t.save_path).name):
+                    if t.save_path in planned:
                         continue
+                    planned.add(t.save_path)
                     all_tasks.append(t)
                     if on_task is not None:
                         on_task(t)

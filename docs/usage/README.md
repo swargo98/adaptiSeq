@@ -69,8 +69,8 @@ Engine / batch / adaptive:
 
 | File | Contents |
 | ---- | -------- |
-| `success.log` | Runs downloaded and verified |
-| `fail.log` | Runs that failed after 3 retry rounds |
+| `success.log` | Runs downloaded and verified (GSA: file names). Not written with `-k` |
+| `fail.log` | Runs that failed after 3 retry rounds, also with `-k` |
 
 **Exit status:** `0` when every requested Run was delivered, `1` when any Run failed
 (named in `fail.log`) or the command could not run. A Run fetched from NCBI SRA because
@@ -80,3 +80,10 @@ is given, in which case it fails.
 A Run already in `success.log` is **skipped** on re-run; remove its line (e.g.
 `sed -i -E '/[[:space:]]SRR7706354([^A-Za-z0-9]|$)/d' success.log`) to force a re-download. Partial files left
 by the segmented engine (`*.part`, `*.part.meta`) are **resumed**, not restarted.
+
+Finished files may be moved to another folder: the Run stays in `success.log` and is not fetched again. If only
+another format of the Run is in the folder (`.fastq.gz` after `-g`, and you now ask for `-q`), the missing one is
+fetched or converted.
+
+**Stopping:** Ctrl-C and `kill` keep the progress of unfinished files and exit with status `130` and `143`. After
+`kill -9` or a crash, at most about the last 10 seconds are fetched again. Run the same command to continue.
