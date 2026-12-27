@@ -4,6 +4,65 @@ Notable changes to adaptiSeq. The newest release is first. Versions 0.1.4 to 0.1
 builds that were never published; their changes are all in 0.1.12 and are listed below under the build that
 made them.
 
+## Unreleased: 56 bug fixes
+`BUGFIX_CHANGELOG.md` in the repository has a section for each bug, with its cause, fix and tests.
+- **Wrong data.** Swapped or duplicated mates no longer pass the md5 check. A merge keeps unpaired reads and no longer mixes
+  in Runs of an Experiment whose ID starts alike. With `-k`, a Run can no longer get the file of a longer Run ID. Two GSA
+  Runs with the same file name no longer overwrite each other: the second is saved as `<CRR>_<name>`. GSA mates are merged
+  by the number in their names, also when GSA lists them in another order.
+- **Damaged files.** A file can no longer end with a hole or cut short after a busy server, a dropped connection, a nearly full
+  disk, damaged resume notes, or two processes that merge the same Experiment. Most of these showed only with `-k`.
+- **Security.** A file name from an archive's table is no longer passed through the shell.
+- **No more endless waiting.** Silent web and FTP servers are given up after a time limit, one damaged file no longer hangs the
+  run, and Ctrl-C works on a full disk.
+- **False success.** These now end in `fail.log` and exit status 1: a failed download with `-k`, a GSA Run without a download
+  link, a metadata table without Runs, and an empty list file. Asking for another format of a finished Run now delivers it.
+  A GSA table that arrives incomplete is fetched again, and a finished Run with a missing FASTQ is noticed.
+- **One problem no longer stops the rest.** A server that does not answer, a full disk, one unavailable Run in a project, or a
+  failed Run before a merge fails only its own part.
+- **Merging (`-e`)** handles Studies with single-end and paired-end Runs, and finishes a merge that was cut short.
+- **Stopping and resuming.** Ctrl-C and `kill` stop the program within seconds and keep the progress of unfinished files. Progress
+  is also saved every 10 seconds.
+- **Less repeated work.** Files are no longer downloaded twice when accessions overlap, when an NCBI link carries a version, or
+  after finished `.fastq.gz` files were moved away. One missing file no longer puts all later files on one connection.
+- **FTP** downloads keep their connections. A normal end of a part used to count as a refusal by the server.
+- **Several processes in one folder** no longer lose lines of the logs or fail on each other's files.
+- List files with a BOM or trailing spaces, and tables with unusual characters in a title, are read correctly.
+
+## 0.1.16: a converted Run is a success only when its FASTQ is complete
+With `-q`, `-g` or `-e`, a `.sra` Run could be listed in `success.log` with its FASTQ missing, cut short or
+never written, and later runs then skipped it for good.
+- **`success.log` is written after conversion, not before.** The `.sra` check used to log the Run as soon as
+  the file verified, and conversion ran afterwards; a failed conversion still read as a success.
+- **The exit codes of `fasterq-dump` and `pigz` are checked.** A crash, a kill or a full disk used to go
+  unnoticed. Such a Run now goes to `fail.log` (with `-Q`, the message ends with the tool's last line).
+- **Conversion is one step that either completes or leaves nothing.** `fasterq-dump` and `pigz` run in a
+  staging folder in `<outdir>/.adaptiseq/staging/`. Only when both succeed are the files moved into the output
+  folder, a record written to `<outdir>/.adaptiseq/runs/<Run>.json` (request, files and sizes, tool versions),
+  and the Run added to `success.log`. File names and both logs are unchanged.
+- **Re-runs.** A Run is skipped when its record matches the request and its files have the recorded sizes.
+  `-q` no longer converts every Run again on each re-run (the old check looked only for `.fastq.gz`). A
+  truncated `.fastq.gz`, or one mate of a pair, no longer counts as converted.
+- **Output of 0.1.15 and earlier** has no record. It is accepted without converting again when it checks out:
+  every `.fastq.gz` decodes to its end, every file ends on a whole FASTQ record, a paired Run has both mates
+  with the same number of reads, and that number equals the Run's spot count in the metadata. Anything else
+  is converted again from the `.sra`.
+- **Run IDs that are prefixes of others.** Converting `SRR123` could pick up `SRR1234`'s metadata row (and so
+  the wrong Experiment) and compress `SRR1234`'s FASTQ files. Run IDs and file names are now matched exactly.
+- **ENA `.sra` files are checked against ENA's md5.** ENA lists `sra_md5` and `sra_bytes`, which were not used.
+  A `.sra` from ENA is now hashed in the download pool as it lands (a bad copy is fetched again in parallel)
+  and checked against that md5 and size, which replaces `vdb-validate` for it. A `.sra` from NCBI, which has
+  no md5 to compare with, is still checked with `vdb-validate`. A wrong `.sra` is deleted before its retry,
+  so the retry is a fresh download. (In December 2026 ENA lists no `.sra` for most Runs, which then come from
+  NCBI, so in practice most `.sra` files are still checked with `vdb-validate`.)
+- **Merge (`-e`)** writes each merged file under a temporary name and renames it when complete; a merge cut
+  short used to leave a partial file that later runs took as already merged.
+- `fasterq-dump`'s temporary files go to the Run's staging folder, instead of `fasterq.tmp*` in the output
+  folder, which was cleaned up with a pattern that matched every Run's files.
+- Two adaptiSeq processes writing to the same output folder no longer convert the same Run at once (a lock
+  per Run).
+- New: `adaptiseq.ConvertError`.
+
 ## 0.1.15: `adaptiseq --install-ascp`
 ENA's Aspera server refuses the `ascp` 4.4.2 in conda's `aspera-cli` 4.14.0, and the `ascli` in that package does not
 start in a fresh conda environment today (`cannot load such file -- webrick`; Ruby no longer bundles it), so

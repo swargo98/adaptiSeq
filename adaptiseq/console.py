@@ -82,10 +82,18 @@ class AnsiReporter(Reporter):
         self._err = err if err is not None else sys.stderr
 
     def info(self, message: str) -> None:
-        print(message, file=self._out)
+        self._print(message, self._out)
 
     def error(self, message: str) -> None:
-        print(message, file=self._err)
+        self._print(message, self._err)
+
+    @staticmethod
+    def _print(message: str, stream: TextIO) -> None:
+        try:
+            print(message, file=stream)
+        except UnicodeEncodeError:
+            # A Chinese file name on a terminal without UTF-8 must not end a download.
+            print(message.encode("ascii", "backslashreplace").decode(), file=stream)
 
 
 class NullReporter(Reporter):

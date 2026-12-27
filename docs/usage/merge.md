@@ -19,7 +19,14 @@ them in a **consistent order** so paired-end `_1`/`_2` files stay aligned.
 Output:
 
 - **single-end** → `SRX*.fastq.gz`
-- **paired-end** → `SRX*_1.fastq.gz` and `SRX*_2.fastq.gz`
+- **paired-end** → `SRX*_1.fastq.gz` and `SRX*_2.fastq.gz`, and `SRX*.fastq.gz` when Runs also have a file of unpaired
+  reads
+- a Sample or Study with **both kinds of Run** → all three: single-end and unpaired reads in the file without a number
+
+An Experiment is merged only when all its Runs are complete. Otherwise the message names the Run that is missing, the
+other Experiments are merged, and the exit status is `1`; run the same command again to finish. Runs that are split
+into different numbers of files (2 and 3, for example) are not merged, because `_1` need not mean the same in both.
+A finished merge is not repeated; delete its merged files to merge again.
 
 > **Note 1**
 > `-e` cannot be used when the input accession is a **Run ID**. adaptiSeq merges
@@ -35,3 +42,7 @@ Output:
 > Merge logic is deterministic — the same inputs produce the same merged bytes.
 > adaptiSeq's engine changes only *how* the per-Run files are fetched, never their
 > contents.
+
+> **Note 4**
+> GSA file names are chosen by the submitter. If two Runs in one folder have a file of the same name, the second is
+> saved as `<CRR>_<name>`.

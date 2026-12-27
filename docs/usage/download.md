@@ -116,7 +116,8 @@ Token-bucket rate limit in MB/s (default **1000**), applied by the engine.
 
 ## `-k`, `--skip-md5`
 
-Skip md5/`vdb-validate` integrity checks. Remove `-k` and re-run to verify later.
+Skip md5/`vdb-validate` integrity checks. Remove `-k` and re-run to verify later. A download that fails is still
+recorded in `fail.log`, with exit status `1`.
 
 ## `-Q`, `--quiet`
 

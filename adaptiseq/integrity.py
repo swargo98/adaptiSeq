@@ -4,10 +4,13 @@ Policy (Section 3.4), reproduced exactly:
 
 * ENA/SRA ``.fastq.gz`` (``-g`` direct mode): md5sum each file against the
   metadata table.
-* ENA/SRA ``.sra``: ``vdb-validate ./SRR``.
+* ENA ``.sra``: md5 and size against ENA's ``sra_md5`` / ``sra_bytes`` (0.1.16).
+* NCBI SRA ``.sra`` (no md5 to compare with): ``vdb-validate ./SRR``.
 * GSA: md5sum against the project ``CRA.md5sum.txt``.
 * Up to three rounds of re-download, then record in ``fail.log``; successes go to
-  ``success.log`` (``$(date)\t$ID``). ``-k`` skips the check entirely.
+  ``success.log`` (``$(date)\t$ID``), except that a ``.sra`` about to be converted is
+  logged by the conversion commit instead (``defer_success``). ``-k`` skips the
+  check entirely.
 
 Retry counter: reset per Run/file (NOTES.md decision #2), not process-global.
 """
@@ -20,22 +23,31 @@ import subprocess
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .accession import read_table, rows_with
 from .console import bright_green, bright_red, bright_yellow, green
-from .logs import mark_fail, mark_success
-from .net import USER_AGENT_MOZILLA, wget_to_file
+from .logs import log_success
+from .net import USER_AGENT_MOZILLA, fetch_whole, file_nonempty, wget_to_file
 from .options import RunContext
 
 
 # ================================ helpers =======================================
 
-def md5sum(path: Path) -> str:
-    """Lower-case md5 hex digest of a file (``md5sum file | awk '{print $1}'``)."""
+# The ENA .sra path download_sra fetches (resolve._RE_SRALINK, dots escaped).
+_RE_ENA_SRALINK = re.compile(r"ftp\.sra\.ebi\.ac\.uk/vol[0-9]/[sde]rr")
+
+def md5sum(path: Path, should_stop: Optional[Callable[[], bool]] = None) -> str:
+    """Lower-case md5 hex digest of a file (``md5sum file | awk '{print $1}'``).
+
+    ``should_stop`` is asked after every MiB; when it says yes the hash is given up with
+    an ``InterruptedError`` (Ctrl-C must not wait for a 50 GB file to be read)."""
     import hashlib
 
     h = hashlib.md5()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
+            if should_stop is not None and should_stop():
+                raise InterruptedError("stopped")
     return h.hexdigest()
 
 
@@ -65,9 +77,8 @@ def _gzip_fastq_files(ctx: RunContext, srr: str) -> List[str]:
         return []
     pat = re.compile(re.escape(srr) + r"(?:_[^;/\s]*)?\.fastq\.gz")
     found: List[str] = []
-    for line in tsv.read_text(errors="replace").splitlines():
-        if srr in line:
-            found.extend(pat.findall(line))
+    for line in rows_with(read_table(tsv), srr):
+        found.extend(pat.findall(line))
     # mapfile keeps order but duplicates collapse naturally via the metadata layout;
     # de-dup while preserving order to avoid double-checking the same name.
     seen = set()
@@ -107,6 +118,46 @@ def fastq_md5s(tsv_text: str) -> Dict[str, str]:
     return out
 
 
+def sra_md5s(tsv_text: str) -> Dict[str, Tuple[str, Optional[int]]]:
+    """Map each Run to ``(md5, size)`` of its ENA ``.sra`` file (``sra_ftp`` /
+    ``sra_md5`` / ``sra_bytes``), for the same file ``download_sra`` fetches from
+    ENA: the first ``sra_ftp`` link that is not SRA Lite.
+
+    Empty for an NCBI runinfo table (no such columns) and for Runs ENA lists no
+    ``.sra`` for. A file fetched from NCBI (``srapath``) is not ENA's object, so
+    callers use this only when the ``.sra`` came from ENA.
+    """
+    lines = tsv_text.splitlines()
+    if not lines:
+        return {}
+    header = lines[0].split("\t")
+    try:
+        i_run = header.index("run_accession")
+        i_ftp, i_md5 = header.index("sra_ftp"), header.index("sra_md5")
+    except ValueError:
+        return {}
+    i_bytes = header.index("sra_bytes") if "sra_bytes" in header else None
+    out: Dict[str, Tuple[str, Optional[int]]] = {}
+    for ln in lines[1:]:
+        cols = ln.split("\t")
+        if len(cols) <= max(i_run, i_ftp, i_md5):
+            continue
+        links = cols[i_ftp].split(";")
+        md5s = cols[i_md5].split(";")
+        sizes = cols[i_bytes].split(";") if i_bytes is not None and i_bytes < len(cols) else []
+        if len(links) != len(md5s):
+            continue
+        for k, (link, digest) in enumerate(zip(links, md5s)):
+            if not link or "lite" in link or not _RE_ENA_SRALINK.search(link):
+                continue
+            if not re.fullmatch(r"[0-9a-fA-F]{32}", digest.strip()):
+                break
+            size = sizes[k].strip() if k < len(sizes) else ""
+            out[cols[i_run]] = (digest.strip().lower(), int(size) if size.isdigit() else None)
+            break
+    return out
+
+
 def _file_key(path: Path) -> Tuple[int, int]:
     st = path.stat()
     return st.st_size, st.st_mtime_ns
@@ -129,27 +180,76 @@ def _md5_cached(ctx: RunContext, path: Path) -> str:
                 return hit[1]
         except OSError:
             pass
-    return md5sum(path)
+    try:
+        return md5sum(path)
+    except FileNotFoundError:
+        return ""        # another process checking the same file has just removed it
 
 
 def _gzip_md5_ok(ctx: RunContext, files: List[str]) -> Tuple[bool, Optional[str]]:
-    """Return (all_pass, first_mismatch). Each file must exist and its md5 must
-    appear somewhere in the metadata.tsv (``grep -q "$md5" metadata``)."""
-    tsv_text = ctx.metadata_tsv().read_text(errors="replace")
+    """Return (all_pass, first_mismatch). Each file must exist and have the md5 ENA
+    lists for *that file*. iSeq accepts an md5 found anywhere in the table
+    (``grep -q "$md5" metadata``), so swapped mates, or one mate twice, passed.
+
+    Only when the table's md5 column does not line up with its files is the md5 looked
+    for in the rows that name the file."""
+    tsv_text = read_table(ctx.metadata_tsv())
+    known = fastq_md5s(tsv_text)
     for fname in files:
         fpath = ctx.path(fname)
         if not fpath.is_file():
             return False, None
         digest = _md5_cached(ctx, fpath)
-        if digest not in tsv_text:
+        if fname in known:
+            ok = digest == known[fname]
+        else:
+            ok = any(digest in ln for ln in tsv_text.splitlines() if fname in ln)
+        if not ok:
             return False, fname
     return True, None
 
 
 # ================================ checkSRA ======================================
 
-def check_sra(ctx: RunContext, srr: str, download_fn: Callable[[], None]) -> bool:
-    """``checkSRA``: md5-verify a Run. Returns True on success, False on final failure."""
+def _sra_ok(ctx: RunContext, srr: str) -> Tuple[bool, bool]:
+    """Check the downloaded ``.sra``. Returns ``(ok, mismatch)``; ``mismatch`` is
+    True when the file is present but wrong, so a retry must fetch it afresh.
+
+    A ``.sra`` fetched from ENA is checked against ENA's ``sra_md5`` and
+    ``sra_bytes``: a match proves the bytes are ENA's, so ``vdb-validate`` is not
+    run. Without an ENA md5 (NCBI downloads, Runs ENA lists no ``.sra`` for) the
+    check is ``vdb-validate`` as before.
+    """
+    path = ctx.path(srr)
+    known = None
+    if ctx.database != "sra" and ctx.metadata_tsv().exists():
+        known = sra_md5s(read_table(ctx.metadata_tsv())).get(srr)
+    if known is None:
+        return vdb_validate(ctx, srr), False
+    digest, size = known
+    try:
+        if size is not None and path.stat().st_size != size:
+            return False, True
+    except FileNotFoundError:
+        return False, False
+    if not path.is_file():
+        return False, False
+    return _md5_cached(ctx, path) == digest, True
+
+
+def check_sra(
+    ctx: RunContext,
+    srr: str,
+    download_fn: Callable[[], None],
+    *,
+    defer_success: bool = False,
+) -> bool:
+    """``checkSRA``: md5-verify a Run. Returns True on success, False on final failure.
+
+    ``defer_success``: the ``.sra`` is about to be converted, so a passing check
+    does not write ``success.log`` (the conversion commit does). Direct ENA
+    ``.fastq.gz`` files are final and are always logged here.
+    """
     opts = ctx.options
     reporter = ctx.reporter
     gzip_mode = opts.gzip and not opts.fastq and ctx.database != "sra"
@@ -178,7 +278,7 @@ def check_sra(ctx: RunContext, srr: str, download_fn: Callable[[], None]) -> boo
                         f"save {srr} in success.log"
                     )
                 )
-                mark_success(ctx.workdir, srr)
+                log_success(ctx.workdir, srr)
                 return True
             if count <= 1:
                 reporter.info(
@@ -212,24 +312,33 @@ def check_sra(ctx: RunContext, srr: str, download_fn: Callable[[], None]) -> boo
                         "save Run ID in fail.log"
                     )
                 )
-                mark_fail(ctx.workdir, srr)
-                ctx.failed = True
+                ctx.record_failure(srr)
                 return False
         else:
-            if vdb_validate(ctx, srr):
-                reporter.info(
-                    bright_green(
-                        f"{srr} download and md5 check successful, "
-                        f"save {srr} in success.log"
+            ok, mismatch = _sra_ok(ctx, srr)
+            if ok:
+                if defer_success:
+                    reporter.info(
+                        bright_green(f"{srr} download and md5 check successful")
                     )
-                )
-                mark_success(ctx.workdir, srr)
+                else:
+                    reporter.info(
+                        bright_green(
+                            f"{srr} download and md5 check successful, "
+                            f"save {srr} in success.log"
+                        )
+                    )
+                    log_success(ctx.workdir, srr)
                 return True
             if count <= 1:
                 reporter.info(
                     f"{bright_yellow('Note')}: {srr} validate failed, "
                     f"retry {count} times"
                 )
+                if mismatch:
+                    # Same as the fastq.gz branch: a full-size wrong file is left
+                    # alone by the engine's resume, so drop it first.
+                    _rm_one(ctx, srr)
                 download_fn()
                 count += 1
                 continue
@@ -250,22 +359,19 @@ def check_sra(ctx: RunContext, srr: str, download_fn: Callable[[], None]) -> boo
                         "save Run ID in fail.log"
                     )
                 )
-                mark_fail(ctx.workdir, srr)
-                ctx.failed = True
+                ctx.record_failure(srr)
                 return False
 
 
 def _rm_files(ctx: RunContext, files: List[str]) -> None:
     for f in files:
-        p = ctx.path(f)
-        if p.is_file():
-            p.unlink()
+        _rm_one(ctx, f)
 
 
 def _rm_one(ctx: RunContext, name: str) -> None:
     p = ctx.path(name)
     if p.is_file():
-        p.unlink()
+        p.unlink(missing_ok=True)       # another process may do the same
 
 
 # ================================ checkGSA ======================================
@@ -287,10 +393,8 @@ def ensure_gsa_md5(ctx: RunContext, cra: str) -> Path:
     import time
 
     md5_path = ctx.path(f"{cra}.md5sum.txt")
-    if md5_path.is_file() and md5_path.stat().st_size == 0:
-        md5_path.unlink()
-    if not md5_path.is_file():
-        csv_text = ctx.metadata_csv().read_text(errors="replace")
+    if not file_nonempty(md5_path):
+        csv_text = read_table(ctx.metadata_csv())
         matches = re.findall(rf"gsa[0-9]+/{re.escape(cra)}|gsa/{re.escape(cra)}", csv_text)
         # uniq (adjacent) then first
         seg = ""
@@ -299,26 +403,45 @@ def ensure_gsa_md5(ctx: RunContext, cra: str) -> Path:
             break
         md5_url = f"{GSA_DOWNLOAD_BASE}{seg}/md5sum.txt"
         for attempt in range(1, GSA_MD5_ATTEMPTS + 1):
-            wget_to_file(md5_url, md5_path, user_agent=USER_AGENT_MOZILLA, quiet=True)
-            if md5_path.is_file() and md5_path.stat().st_size > 0:
+            # (several Runs of one project are resolved at the same time, and a list that
+            # stopped half way must not count as the whole one)
+            if fetch_whole(wget_to_file, md5_url, md5_path, user_agent=USER_AGENT_MOZILLA,
+                           quiet=True, tries=1):
                 break
-            if md5_path.is_file():
-                md5_path.unlink()
             if attempt < GSA_MD5_ATTEMPTS:
                 time.sleep(2 ** attempt)
     return md5_path
 
 
-def _gsa_listed_size(ctx: RunContext, filename: str) -> Optional[int]:
-    """The file's size in the GSA run-info table (FileName/FileSize, ``|``-split)."""
+def gsa_md5_text(ctx: RunContext, cra: str) -> str:
+    """The project's md5 list, "" when GSA does not give one.
+
+    The list is deleted when an accession is finished, so another process working in the
+    same folder can remove it between our fetch and our read: then it is fetched again."""
+    for _ in range(3):
+        path = ensure_gsa_md5(ctx, cra)
+        if not file_nonempty(path):
+            return ""
+        try:
+            return read_table(path)
+        except FileNotFoundError:
+            continue
+    return ""
+
+
+def _gsa_listed_size(ctx: RunContext, filename: str, crr: str = "") -> Optional[int]:
+    """The file's size in the GSA run-info table (FileName/FileSize, ``|``-split), from
+    the row of Run ``crr`` when it is given."""
     import csv
     import io
 
     try:
-        text = ctx.metadata_csv().read_text(errors="replace")
+        text = read_table(ctx.metadata_csv())
     except OSError:
         return None
     for row in csv.DictReader(io.StringIO(text)):
+        if crr and row.get("Run") != crr:
+            continue
         names = (row.get("FileName") or "").split("|")
         sizes = (row.get("FileSize") or "").split("|")
         for n, sz in zip(names, sizes):
@@ -327,30 +450,47 @@ def _gsa_listed_size(ctx: RunContext, filename: str) -> Optional[int]:
     return None
 
 
-def verify_gsa(ctx: RunContext, filename: str, cra: str) -> Optional[bool]:
+def verify_gsa(ctx: RunContext, filename: str, cra: str, crr: str = "",
+               save_name: Optional[str] = None) -> Optional[bool]:
     """Return None if the md5 check is skipped (md5sum unavailable or empty list),
-    else True/False for the comparison against ``CRA.md5sum.txt``."""
-    md5_path = ensure_gsa_md5(ctx, cra)
-    if shutil.which("md5sum") is None or not (
-        md5_path.is_file() and md5_path.stat().st_size > 0
-    ):
+    else True/False for the comparison against ``CRA.md5sum.txt``.
+
+    ``filename`` is GSA's name for the file; ``crr`` its Run, which tells two files of
+    one name apart; ``save_name`` the name it has on disk, when that differs."""
+    md5_text = gsa_md5_text(ctx, cra)
+    fpath = ctx.path(save_name or filename)
+    if shutil.which("md5sum") is None or not md5_text:
         # No md5 to compare: at least the size must match the run-info table.
-        listed = _gsa_listed_size(ctx, filename)
-        fpath = ctx.path(filename)
+        listed = _gsa_listed_size(ctx, filename, crr)
         if listed is not None and fpath.is_file() and fpath.stat().st_size != listed:
             return False
         return None
-    wanted = ""
-    for line in md5_path.read_text(errors="replace").splitlines():
-        if filename in line:
-            parts = line.split()
-            if parts:
-                wanted = parts[0].lower()
-            break
-    fpath = ctx.path(filename)
-    if fpath.is_file() and _md5_cached(ctx, fpath) == wanted:
+    wanted = gsa_md5_of(gsa_md5_index(md5_text), filename, crr)
+    if wanted and fpath.is_file() and _md5_cached(ctx, fpath) == wanted:
         return True
     return False
+
+
+def gsa_md5_index(md5_text: str) -> Dict[str, List[Tuple[str, str]]]:
+    """Map each file name in a GSA ``md5sum.txt`` to its ``(Run, md5)`` entries. The Run
+    is the file's folder (``md5  /CRA/CRR/name``), or "" when the path has none."""
+    out: Dict[str, List[Tuple[str, str]]] = {}
+    for line in md5_text.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            path = parts[1].strip().split("/")
+            run = path[-2] if len(path) > 1 and re.match(r"^CRR[0-9]+$", path[-2]) else ""
+            out.setdefault(path[-1], []).append((run, parts[0].lower()))
+    return out
+
+
+def gsa_md5_of(index: Dict[str, List[Tuple[str, str]]], filename: str, crr: str = "") -> str:
+    """The md5 of exactly ``filename`` (``1_R1.fq.gz`` is not ``11_R1.fq.gz``) of Run
+    ``crr``; "" when the list has none."""
+    entries = index.get(filename, [])
+    if crr:
+        entries = ([e for e in entries if e[0] == crr] or [e for e in entries if not e[0]])
+    return entries[0][1] if entries else ""
 
 
 def gsa_md5s(md5_text: str) -> Dict[str, str]:

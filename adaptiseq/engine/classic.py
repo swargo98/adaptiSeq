@@ -18,11 +18,11 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 from ..console import bright_yellow, green_bold, red_bold, Reporter, NullReporter
 from ..errors import PreflightError
-from ..net import USER_AGENT_MOZILLA, wget_to_file
+from ..net import USER_AGENT_MOZILLA, fetch_whole, file_nonempty, wget_to_file
 
 GSA_ASPERA_KEY = ".asperaGSA.openssh"
 GSA_ASPERA_KEY_URL = (
@@ -137,6 +137,18 @@ def _which(name: str) -> Optional[str]:
     return shutil.which(name)
 
 
+# Downloads running now. The Aspera pool starts them from helper threads, where Ctrl-C and
+# kill do not arrive.
+_running: Set[subprocess.Popen] = set()
+
+
+def stop_transfers() -> None:
+    """Stop the ``ascp``/``wget``/``axel`` processes this program has running; each keeps
+    its partial file and resumes it next time."""
+    for proc in list(_running):
+        proc.terminate()
+
+
 class ClassicEngine:
     """``wget``/``axel`` + ``ascp`` transport, configured from :class:`Options`."""
 
@@ -187,7 +199,10 @@ class ClassicEngine:
 
     # --- aspera (ascp) ----------------------------------------------------------
     def fetch_aspera(self, link: str, db: str, save_path: Optional[str] = None) -> bool:
-        """``executeAspera`` for ``db`` in {ENA, GSA}."""
+        """``executeAspera`` for ``db`` in {ENA, GSA}.
+
+        ``ascp`` saves under the remote name. For a different ``save_path`` the file is
+        fetched into a folder of its own, where ascp can resume it, and then moved."""
         opts = self.options
         if db == "ENA":
             key = find_ena_aspera_key()
@@ -211,6 +226,10 @@ class ClassicEngine:
         else:  # pragma: no cover
             raise ValueError(f"Unknown aspera db: {db}")
 
+        remote_name = link.rsplit("/", 1)[-1]
+        dest = "."
+        if save_path and save_path != remote_name:
+            dest = f".adaptiseq/aspera/{save_path}"
         ascp = ascp_path() or "ascp"
         cmd = [ascp]
         if opts.quiet:
@@ -222,10 +241,18 @@ class ClassicEngine:
             "-l", f"{opts.speed}M",
             "-k1",
             "-d", aspera_link,
-            ".",
+            dest,
         ]
-        ok = self._run(cmd) == 0
-        if not ok and db == "ENA" and not getattr(self, "_ascp_hint_shown", False):
+        code = self._run(cmd)
+        ok = code == 0
+        if ok and dest != ".":
+            os.replace(self.workdir / dest / remote_name, self.workdir / save_path)
+            try:
+                (self.workdir / dest).rmdir()
+            except OSError:
+                pass
+        # (a negative code: stopped by a signal, which says nothing about the ascp version)
+        if code > 0 and db == "ENA" and not getattr(self, "_ascp_hint_shown", False):
             self._ascp_hint_shown = True
             version = ".".join(str(x) for x in ascp_version(ascp)) or "unknown version"
             self.reporter.info(
@@ -239,14 +266,15 @@ class ClassicEngine:
 
     def _ensure_gsa_key(self) -> str:
         key = self.workdir / GSA_ASPERA_KEY
-        if not key.is_file():
-            wget_to_file(
+        if not file_nonempty(key):
+            fetch_whole(
+                wget_to_file,
                 GSA_ASPERA_KEY_URL,
                 key,
                 user_agent=USER_AGENT_MOZILLA,
                 quiet=True,
             )
-        if not key.is_file():
+        if not file_nonempty(key):
             raise PreflightError(
                 f"{GSA_ASPERA_KEY} is not exist",
                 "Please download GSA Aspera key file from "
@@ -257,9 +285,17 @@ class ClassicEngine:
     def _run(self, cmd, discard: bool = False) -> int:
         stdout = subprocess.DEVNULL if discard else None
         stderr = subprocess.DEVNULL if discard else None
-        return subprocess.run(
+        with subprocess.Popen(
             cmd, cwd=str(self.workdir), stdout=stdout, stderr=stderr
-        ).returncode
+        ) as proc:
+            _running.add(proc)
+            try:
+                return proc.wait()
+            except BaseException:
+                proc.kill()          # as subprocess.run does
+                raise
+            finally:
+                _running.discard(proc)
 
 
 def get_engine(options, workdir, reporter=None):

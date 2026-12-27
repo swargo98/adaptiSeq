@@ -33,7 +33,12 @@ def run_sync(coro: "Coroutine[Any, Any, T]") -> T:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         # No event loop running in this thread: the normal, fast path.
-        return asyncio.run(coro)
+        try:
+            return asyncio.run(coro)
+        except asyncio.CancelledError:
+            # Nothing but Ctrl-C (or the CLI's SIGTERM) cancels it. asyncio nearly always
+            # says so itself; a signal in its last steps comes out like this.
+            raise KeyboardInterrupt from None
 
     # A loop is already running in this thread.
     if getattr(loop, "_nest_patched", False):

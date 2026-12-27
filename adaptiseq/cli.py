@@ -9,7 +9,10 @@ exact ``Error`` / ``How to solve?`` two-line format with exit code 1.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import signal
 import sys
+import threading
 from pathlib import Path
 from typing import List, Optional
 
@@ -178,6 +181,10 @@ def _read_input(value: str) -> List[str]:
     return load_accessions(value)
 
 
+def _is_number(value: str) -> bool:
+    return value.isascii() and value.isdigit()      # "\u00b2".isdigit() is true as well
+
+
 def _validate_choice(label: str, flag: str, value: str, allowed, hints, reporter) -> str:
     low = value.lower()
     if low not in allowed:
@@ -188,6 +195,30 @@ def _validate_choice(label: str, flag: str, value: str, allowed, hints, reporter
         )
         sys.exit(1)
     return low
+
+
+@contextlib.contextmanager
+def _terminate_like_ctrl_c():
+    """Let SIGTERM (``kill``, a batch system ending a job) stop the run the way Ctrl-C
+    does, so that unfinished files keep their progress and tools started here are stopped.
+    Yields a list that holds the signal once it has arrived."""
+    got: List[int] = []
+    if threading.current_thread() is not threading.main_thread():
+        yield got            # Python delivers signals to the main thread only
+        return
+
+    def handler(signum, _frame):
+        got.append(signum)
+        if signal.getsignal(signal.SIGINT) in (signal.SIG_IGN, signal.SIG_DFL, None):
+            # Started with "&" in a script or with nohup: Ctrl-C is ignored there.
+            raise KeyboardInterrupt
+        signal.raise_signal(signal.SIGINT)
+
+    previous = signal.signal(signal.SIGTERM, handler)
+    try:
+        yield got
+    finally:
+        signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -247,14 +278,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     def _posint(label: str, flag: str, value: str, default: int, hint: str) -> int:
         if value is None:
             return default
-        if not value.isdigit() or int(value) <= 0:
+        if not _is_number(value) or int(value) <= 0:
             _emit_error(reporter, f"Invalid {label}: {value}", hint)
             sys.exit(1)
         return int(value)
 
     # iseq does not validate -t as a positive int (it passes it straight through);
-    # we coerce leniently, defaulting to 8 on a non-integer.
-    threads = int(args.threads) if str(args.threads).isdigit() else 8
+    # we coerce leniently, defaulting to 8 on a non-integer (and on 0, which pigz refuses
+    # after everything has been downloaded).
+    threads = (int(args.threads) if _is_number(str(args.threads)) else 0) or 8
     speed = _posint(
         "speed", "-s", args.speed, 1000,
         'Please use a positive integer for the "-s" option, such as "-s 1000" '
@@ -298,7 +330,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         'Please use a positive integer for the "--meta-jobs" option')
     try:
         cc_penalty = float(args.cc_penalty)
-        if cc_penalty < 1.0:
+        if not 1.0 <= cc_penalty < float("inf"):
             raise ValueError
     except ValueError:
         _emit_error(reporter, f"Invalid cc-penalty: {args.cc_penalty}",
@@ -313,7 +345,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     'Please use a float in (0, 1] for the "--aspera-efficiency" option')
         return 1
 
-    accessions = _read_input(args.input)
+    try:
+        accessions = _read_input(args.input)
+    except AdaptiSeqError as exc:
+        _emit_error(reporter, exc.message, exc.solution)
+        return 1
 
     # --- merge accession-type guards ---
     if merge is not None:
@@ -387,11 +423,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     # --- run ---
-    try:
-        ctx = core.run(accessions, options, reporter=reporter, workdir=workdir)
-    except AdaptiSeqError as exc:
-        _emit_error(reporter, exc.message, exc.solution)
-        return 1
+    with _terminate_like_ctrl_c() as terminated:
+        try:
+            ctx = core.run(accessions, options, reporter=reporter, workdir=workdir)
+        except AdaptiSeqError as exc:
+            _emit_error(reporter, exc.message, exc.solution)
+            return 1
+        except OSError as exc:
+            if exc.errno not in core.DISK_ERRORS:
+                raise                   # not expected: show where it came from
+            _emit_error(reporter, core.disk_message(exc),
+                        "Solve this and run the same command again: finished Runs are "
+                        "skipped and unfinished files continue where they stopped")
+            return 1
+        except KeyboardInterrupt:
+            _emit_error(reporter, "Stopped before the end",
+                        "Run the same command again: finished Runs are skipped and "
+                        "unfinished files continue where they stopped")
+            return 128 + (terminated[0] if terminated else signal.SIGINT)
 
     if ctx.failed:
         reporter.error(

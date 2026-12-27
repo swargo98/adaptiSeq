@@ -9,21 +9,32 @@ typed exceptions instead of exiting (Section 6).
 
 from __future__ import annotations
 
+import errno
+import logging
 import shutil
 from pathlib import Path
 from typing import List
 from urllib.parse import urlsplit
 
 from . import metadata as meta
-from . import resolve, integrity, convert, merge
+from . import resolve, commit, integrity, convert, merge
 from ._async import run_sync
-from .accession import is_gsa
-from .console import bright_yellow, green, green_bold, red_bold
-from .errors import AdaptiSeqError, MetadataError
+from .accession import csv_fields, is_gsa, read_table
+from .console import bright_red, bright_yellow, green, green_bold, red_bold
+from .errors import AdaptiSeqError, MetadataError, PreflightError
 from .engine import get_engine
-from .logs import ensure_success_log, in_success, mark_fail
-from .net import file_nonempty
+from .logs import ensure_success_log, in_success, remove_from_fail, remove_from_success
 from .options import Options, RunContext
+from .outputs import gsa_save_name, run_done
+
+log = logging.getLogger("adaptiseq.core")
+
+# The disk, not the program: full, over quota, read-only, not ours to write.
+DISK_ERRORS = {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES, errno.EPERM}
+
+
+def disk_message(exc: OSError) -> str:
+    return f"{exc.strerror or exc}" + (f": {exc.filename}" if exc.filename else "")
 
 
 def _check_file(path: Path) -> None:
@@ -49,6 +60,40 @@ def process_accession(ctx: RunContext, accession: str) -> None:
     _finished_banner(ctx, accession)
 
 
+def _report_failure(ctx: RunContext, token: str, exc: Exception, nxt: str) -> None:
+    """Report ``exc``, record ``token`` in fail.log, and let the caller go on with the
+    next one (``nxt``: "accession" or "Run")."""
+    if isinstance(exc, AdaptiSeqError):
+        ctx.reporter.error(f"{red_bold('Error')}: {exc.message}")
+        if exc.solution:
+            ctx.reporter.error(f"{green_bold('How to solve?')} {exc.solution}")
+    else:
+        # Not one of ours (a full disk, a bug): same rule for the list, but
+        # keep the traceback in the log, because this one needs a look.
+        log.error("unexpected error for %s", token, exc_info=exc)
+        ctx.reporter.error(f"{red_bold('Error')}: {token}: {type(exc).__name__}: {exc}")
+    ctx.reporter.info(
+        f"{bright_yellow('Note')}: {token} failed, save it in fail.log "
+        f"and continue with the next {nxt}"
+    )
+    ctx.record_failure(token)
+
+
+def _each_run(ctx: RunContext, runs: List[str], process) -> None:
+    """``process(run)`` for every Run of one accession. In a project, a Run that cannot
+    be fetched is recorded and the others still get their turn; the error of an accession
+    with a single Run, and a missing tool, go to the caller as before."""
+    for run in runs:
+        try:
+            process(run)
+        except PreflightError:
+            raise
+        except Exception as exc:
+            if len(runs) == 1:
+                raise
+            _report_failure(ctx, run, exc, "Run")
+
+
 # ================================ GSA branch ====================================
 
 def _process_gsa(ctx: RunContext, accession: str) -> None:
@@ -56,7 +101,7 @@ def _process_gsa(ctx: RunContext, accession: str) -> None:
     opts = ctx.options
     csv = ctx.metadata_csv(accession)
 
-    if file_nonempty(csv) and meta.gsa_csv_has_rows(csv):
+    if meta.gsa_csv_has_rows(csv):
         reporter.info(
             f"{green('Note')}: {csv.name} exists, skip downloading metadata "
             f"for {accession}"
@@ -78,9 +123,9 @@ def _process_gsa(ctx: RunContext, accession: str) -> None:
         f"in {csv.name}"
     )
 
-    csv_text = csv.read_text(errors="replace")
+    csv_text = read_table(csv)
     csv_lines = csv_text.splitlines()
-    crrs = sorted({_csv_field(ln, 1) for ln in csv_lines[1:] if _csv_field(ln, 1)})
+    crrs = meta.gsa_runs(csv_text)
     cra_list = resolve._uniq_adjacent(resolve._RE_CRA.findall(csv_text))
     if not crrs:
         # Never report "download finished" for an accession that resolved to
@@ -90,13 +135,15 @@ def _process_gsa(ctx: RunContext, accession: str) -> None:
             f"Remove {csv.name} and retry; GSA may have answered with a partial table",
         )
 
-    for crr in crrs:
+    def process(crr: str) -> None:
         ensure_success_log(ctx.workdir)
+        ctx.failed_ids.discard(crr)
         filenames: List[str] = []
         for ln in csv_lines[1:]:
             if _csv_field(ln, 1) == crr:
                 filenames.extend(
-                    p for p in _csv_field(ln, 5).split("|") if p
+                    gsa_save_name(ctx.workdir, crr, p)
+                    for p in _csv_field(ln, 5).split("|") if p
                 )
         all_present = all(in_success(ctx.workdir, f) for f in filenames) and filenames
         if all_present:
@@ -105,13 +152,16 @@ def _process_gsa(ctx: RunContext, accession: str) -> None:
                 "check success.log for details. If you want to download it again, "
                 f"please remove it from success.log (sed -i -E '/[[:space:]]{crr}([^A-Za-z0-9]|$)/d' success.log)"
             )
+            for f in filenames:
+                remove_from_fail(ctx.workdir, f)
         else:
             resolve.download_gsa(ctx, crr)
 
+    _each_run(ctx, crrs, process)
+
     for cra in cra_list:
         md5 = ctx.path(f"{cra}.md5sum.txt")
-        if md5.exists():
-            md5.unlink()
+        md5.unlink(missing_ok=True)
 
     if opts.merge is not None:
         reporter.info(
@@ -130,14 +180,100 @@ def _run_files_present(ctx: RunContext, srr: str) -> bool:
     check only ever matched the ``.sra`` path — leaving batch-prefetched fastq
     runs to pay a full per-accession network resolution they did not need.
     """
+    return all(ctx.path(f).is_file() for f in _expected_files(ctx, srr))
+
+
+def _expected_files(ctx: RunContext, srr: str) -> List[str]:
+    """The files ``download_sra`` saves for ``srr`` with these options."""
     opts = ctx.options
-    gzip_mode = opts.gzip and not opts.fastq and ctx.database != "sra"
-    if gzip_mode:
+    if opts.gzip and not opts.fastq and ctx.database != "sra":
         files = integrity._gzip_fastq_files(ctx, srr)
         if files:
-            return all(ctx.path(f).is_file() for f in files)
+            return files
         # No ENA fastq.gz mirror: the Run was fetched as a .sra (see check_sra).
-    return ctx.path(srr).is_file()
+    return [srr]
+
+
+def _fetch_unchecked(ctx: RunContext, srr: str) -> bool:
+    """``-k``: get the Run's files without checking them. True when they were delivered.
+
+    Without a check this is the only place a failed download can show, so the engine's
+    answer counts, and a file already on disk is trusted only when nothing says it may be
+    cut short (classic ``wget`` and ``ascp`` write to the final name)."""
+    names = _expected_files(ctx, srr)
+    trusted = ctx.options.engine != "classic" and not ctx.batch_failed.intersection(names)
+    if trusted and _run_files_present(ctx, srr):
+        return True
+    return resolve.download_sra(ctx, srr) is not False and _run_files_present(ctx, srr)
+
+
+def _fetch_again(ctx: RunContext, srr: str) -> None:
+    """Say that a listed Run is fetched again, and take it off success.log first.
+
+    ``ascp``, ``axel`` and classic ``wget`` write to the final name. If the program was
+    killed now, a file cut short would be in the folder under a Run that success.log calls
+    done, and the next run would skip it unchecked. Listed again when it is verified."""
+    ctx.reporter.info(
+        f"{green('Note')}: {srr} is in success.log, but the files asked for now "
+        "are not all here (another format was fetched before, or some are gone); "
+        "get them"
+    )
+    remove_from_success(ctx.workdir, srr)
+
+
+def _fetch_again_listed(ctx: RunContext, tasks) -> None:
+    """:func:`_fetch_again` for the Runs of a parallel download, before it starts. (GSA
+    lists files, not Runs, and a listed GSA file is never a task.)"""
+    for run in sorted({t.run for t in tasks if t.run and not is_gsa(t.accession)}):
+        if in_success(ctx.workdir, run):
+            _fetch_again(ctx, run)
+
+
+def _process_run(ctx: RunContext, srr: str, defer: bool) -> None:
+    """Fetch, check and convert one Run."""
+    reporter = ctx.reporter
+    opts = ctx.options
+    ensure_success_log(ctx.workdir)
+    ctx.failed_ids.discard(srr)      # a new try (the Run may be in two accessions)
+    verified = None
+    if run_done(ctx.workdir, opts, srr, lambda: integrity._gzip_fastq_files(ctx, srr)):
+        reporter.info(
+            f"{green('Note')}: {srr} has been downloaded successfully, please "
+            "check success.log for details. If you want to download it again, "
+            f"please remove it from success.log (sed -i -E '/[[:space:]]{srr}([^A-Za-z0-9]|$)/d' success.log)"
+        )
+        remove_from_fail(ctx.workdir, srr)
+    else:
+        if in_success(ctx.workdir, srr):
+            _fetch_again(ctx, srr)
+        if opts.skip_md5:
+            if not _fetch_unchecked(ctx, srr):
+                reporter.info(
+                    bright_red(f"{srr} could not be downloaded, save Run ID in fail.log")
+                )
+                ctx.record_failure(srr)
+                return
+            reporter.info(
+                f"{green('Note')}: Skip md5 check for {srr}, as -k option is used"
+            )
+        else:
+            # Files already on disk (pre-fetched by the parallel batch phase, or a
+            # resumed run) are verified (md5) without re-resolving/re-downloading;
+            # check_sra's retry closure still re-downloads if a present file is bad.
+            if not _run_files_present(ctx, srr):
+                resolve.download_sra(ctx, srr)
+            verified = integrity.check_sra(
+                ctx, srr, lambda: resolve.download_sra(ctx, srr),
+                defer_success=defer,
+            )
+
+    if verified is False:
+        return  # already in fail.log; its .sra was removed
+    # -k never writes success.log (iseq parity); a Run that was already
+    # listed is not listed twice.
+    converted = convert.maybe_convert(ctx, srr, record_success=not opts.skip_md5)
+    if opts.skip_md5 and converted is not False:
+        remove_from_fail(ctx.workdir, srr)   # delivered now; an earlier try may be there
 
 
 def _process_sra(ctx: RunContext, accession: str) -> None:
@@ -145,8 +281,7 @@ def _process_sra(ctx: RunContext, accession: str) -> None:
     opts = ctx.options
     tsv = ctx.metadata_tsv(accession)
 
-    if (file_nonempty(tsv) and not meta.has_ena_error(tsv)
-            and (meta.is_ena_tsv(tsv) or not opts.no_sra_fallback)):
+    if meta.sra_table_usable(tsv, opts.no_sra_fallback):
         reporter.info(
             f"{green('Note')}: {tsv.name} exists, skip downloading metadata "
             f"for {accession}"
@@ -168,37 +303,19 @@ def _process_sra(ctx: RunContext, accession: str) -> None:
         f"in {tsv.name}"
     )
 
-    tsv_lines = tsv.read_text(errors="replace").splitlines()
-    srrs = [ln.split("\t")[0] for ln in tsv_lines[1:] if ln.split("\t")[0]]
+    srrs = list(dict.fromkeys(meta.table_runs(read_table(tsv)) or []))
+    if not srrs:
+        # Never report "download finished" for an accession that resolved to nothing.
+        raise MetadataError(
+            f"No Run found for {accession} in {tsv.name}",
+            f"Remove {tsv.name} and retry; the archive may have answered with a "
+            "partial table",
+        )
 
-    for srr in srrs:
-        ensure_success_log(ctx.workdir)
-        if in_success(ctx.workdir, srr):
-            reporter.info(
-                f"{green('Note')}: {srr} has been downloaded successfully, please "
-                "check success.log for details. If you want to download it again, "
-                f"please remove it from success.log (sed -i -E '/[[:space:]]{srr}([^A-Za-z0-9]|$)/d' success.log)"
-            )
-        elif _run_files_present(ctx, srr):
-            # Files already on disk — e.g. pre-fetched by the parallel batch phase,
-            # or a resumed run. Verify (md5) without re-resolving/re-downloading;
-            # check_sra's retry closure still re-downloads if a present file is bad.
-            if not opts.skip_md5:
-                integrity.check_sra(ctx, srr, lambda s=srr: resolve.download_sra(ctx, s))
-            else:
-                reporter.info(
-                    f"{green('Note')}: Skip md5 check for {srr}, as -k option is used"
-                )
-        else:
-            resolve.download_sra(ctx, srr)
-            if not opts.skip_md5:
-                integrity.check_sra(ctx, srr, lambda s=srr: resolve.download_sra(ctx, s))
-            else:
-                reporter.info(
-                    f"{green('Note')}: Skip md5 check for {srr}, as -k option is used"
-                )
-
-        convert.maybe_convert(ctx, srr)
+    # With -q/-e/-g a verified .sra is converted before the Run counts as done:
+    # success.log is then written by the conversion commit, not by the check.
+    defer = convert.conversion_requested(ctx)
+    _each_run(ctx, srrs, lambda srr: _process_run(ctx, srr, defer))
 
     if opts.merge is not None:
         reporter.info(
@@ -210,7 +327,7 @@ def _process_sra(ctx: RunContext, accession: str) -> None:
 # ================================ file-list previews ============================
 
 def _csv_field(line: str, n: int) -> str:
-    parts = line.split(",")
+    parts = csv_fields(line)
     return parts[n - 1] if len(parts) >= n else ""
 
 
@@ -224,7 +341,7 @@ def _to_float(value: str) -> float:
 
 def _print_gsa_filelist(ctx: RunContext, csv: Path) -> None:
     """The GSA file-list preview (field 5 = filenames, field 6 = sizes)."""
-    lines = csv.read_text(errors="replace").splitlines()
+    lines = read_table(csv).splitlines()
     for ln in lines[1:]:
         filenames = _csv_field(ln, 5).split("|")
         sizes = _csv_field(ln, 6).split("|")
@@ -238,7 +355,7 @@ def _print_gsa_filelist(ctx: RunContext, csv: Path) -> None:
 def _print_sra_filelist(ctx: RunContext, tsv: Path) -> None:
     """The SRA file-list preview, including the gzip vs sra column math."""
     opts = ctx.options
-    text = tsv.read_text(errors="replace")
+    text = read_table(tsv)
     lines = text.splitlines()
     fastq_link_present = bool(
         resolve._RE_FASTQLINK.search(text) and ".fastq.gz" in text
@@ -305,6 +422,7 @@ def run(
         workdir=workdir,
     )
     ctx.engine = get_engine(options, workdir, ctx.reporter)
+    commit.clean_staging(workdir)
 
     # A repeated accession (lists concatenated from several projects overlap) is processed once.
     # Resolved in parallel, two copies of the same accession wrote the same metadata file at the
@@ -340,16 +458,8 @@ def run(
         # reason). It is reported, recorded in fail.log, and the run exits 1.
         try:
             process_accession(ctx, accession)
-        except AdaptiSeqError as exc:
-            ctx.reporter.error(f"{red_bold('Error')}: {exc.message}")
-            if exc.solution:
-                ctx.reporter.error(f"{green_bold('How to solve?')} {exc.solution}")
-            ctx.reporter.info(
-                f"{bright_yellow('Note')}: {accession} failed, save it in fail.log "
-                "and continue with the next accession"
-            )
-            mark_fail(ctx.workdir, accession)
-            ctx.failed = True
+        except Exception as exc:
+            _report_failure(ctx, accession, exc, "accession")
     return ctx
 
 
@@ -384,6 +494,17 @@ def _aspera_download_phase(ctx: RunContext, sra_accs: List[str]) -> None:
     tasks, unresolved = resolve_all(sra_accs, opts, ctx.workdir, meta_jobs=opts.meta_jobs)
     for acc in unresolved:
         reporter.error(f"{green('Note')}: could not resolve {acc} for aspera")
+    _fetch_again_listed(ctx, tasks)
+    # NCBI has no Aspera server: ascp took such a link for a local path and failed three
+    # times per Run. Those files go through the ordinary pool, over HTTPS.
+    other = [t for t in tasks if not _is_ena_url(t.url)]
+    tasks = [t for t in tasks if _is_ena_url(t.url)]
+    if other and opts.engine == "segmented":
+        reporter.info(
+            f"{bright_yellow('Note')}: SRA database does not support Aspera download, "
+            f"switch to https for {len(other)} file(s)"
+        )
+        _run_pool(ctx, other)
     # Convert resolved URLs into ascp tasks (host/path form + db).
     for t in tasks:
         t.url = _strip_scheme(t.url)
@@ -400,12 +521,17 @@ def _aspera_download_phase(ctx: RunContext, sra_accs: List[str]) -> None:
         return ctx.engine.fetch_aspera(task.url, task.aspera_db or "ENA")
 
     bd = AsperaBatchDownloader(download_fn, opts, ctx.workdir, reporter)
-    run_sync(bd.run(tasks))
+    ctx.batch_failed.update(run_sync(bd.run(tasks)) or ())
     controller = getattr(bd, "_controller", None)
     if controller is not None and controller.trajectory:
         traj = ", ".join(f"{w}w@{t:.0f}Mbps(eff{e:.2f})"
                          for w, t, e in controller.trajectory)
         reporter.info(f"{green('Note')}: aspera worker trajectory: {traj}")
+
+
+def _is_ena_url(url: str) -> bool:
+    host = urlsplit(url if "://" in url else "//" + url).hostname or ""
+    return host.endswith("ebi.ac.uk")
 
 
 def _non_ena_accessions(tasks) -> List[str]:
@@ -415,11 +541,23 @@ def _non_ena_accessions(tasks) -> List[str]:
     for t in tasks:
         if is_gsa(t.accession):
             continue          # GSA is its own archive, not an SRA fallback
-        url = t.url if "://" in t.url else "//" + t.url
-        host = urlsplit(url).hostname or ""
-        if not host.endswith("ebi.ac.uk") and t.accession not in out:
+        if not _is_ena_url(t.url) and t.accession not in out:
             out.append(t.accession)
     return out
+
+
+def _run_pool(ctx: RunContext, tasks) -> None:
+    """Download ``tasks`` with the adaptive HTTP(S)/FTP pool."""
+    from .batch import BatchDownloader
+
+    bd = BatchDownloader(ctx.engine, ctx.options, ctx.workdir, ctx.reporter)
+    ctx.batch_failed.update(run_sync(bd.run(tasks)) or ())
+    ctx.verified_md5.update(getattr(bd, "verified", {}))
+    controller = getattr(bd, "_controller", None)
+    if controller is not None:
+        summary = controller.summary()
+        if summary:
+            ctx.reporter.info(f"{green('Note')}: adaptive worker summary: {summary}")
 
 
 def _batch_download_phase(ctx: RunContext, sra_accs: List[str]) -> None:
@@ -428,7 +566,7 @@ def _batch_download_phase(ctx: RunContext, sra_accs: List[str]) -> None:
     loop, which finds the files already present."""
     import asyncio
 
-    from .batch import BatchDownloader, resolve_all
+    from .batch import resolve_all
 
     opts = ctx.options
     reporter = ctx.reporter
@@ -442,6 +580,7 @@ def _batch_download_phase(ctx: RunContext, sra_accs: List[str]) -> None:
         )
     if not tasks:
         return
+    _fetch_again_listed(ctx, tasks)
     # The resolver runs on a NullReporter, so say here which accessions left ENA
     # (an explicit -d sra asks for that and needs no note).
     if opts.database != "sra":
@@ -458,11 +597,4 @@ def _batch_download_phase(ctx: RunContext, sra_accs: List[str]) -> None:
         f"{_worker_cap_label(opts.jobs, len(tasks))} "
         f"({'adaptive' if opts.adaptive else 'fixed'} concurrency)"
     )
-    bd = BatchDownloader(ctx.engine, opts, ctx.workdir, reporter)
-    run_sync(bd.run(tasks))
-    ctx.verified_md5.update(getattr(bd, "verified", {}))
-    controller = getattr(bd, "_controller", None)
-    if controller is not None:
-        summary = controller.summary()
-        if summary:
-            reporter.info(f"{green('Note')}: adaptive worker summary: {summary}")
+    _run_pool(ctx, tasks)

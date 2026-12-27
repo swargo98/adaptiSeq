@@ -14,6 +14,10 @@ IDs** (the 2nd tab field), so the exact date string is cosmetic; we still write 
 size or modification time differs from what this process last saw (another process, or a
 hand edit), and kept current by ``mark_success`` so a batch does not re-read the file for
 every Run.
+
+Several adaptiSeq processes may write to one folder (the jobs of a cluster array). Every
+change to a log therefore holds a lock on that file; without it, one process rewriting
+``fail.log`` dropped the lines another had just added.
 """
 
 from __future__ import annotations
@@ -22,6 +26,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Dict, Set, Tuple
+
+from .commit import flock
 
 SUCCESS_LOG = "success.log"
 FAIL_LOG = "fail.log"
@@ -65,11 +71,39 @@ def _matches(entry: str, token: str) -> bool:
 def _read_keys(p: Path) -> Tuple[int, int, Set[str]]:
     st = p.stat()
     keys: Set[str] = set()
-    for line in p.read_text(errors="replace").splitlines():
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
         entry = _field(line)
         if entry:
             keys |= _keys(entry)
     return st.st_mtime_ns, st.st_size, keys
+
+
+def _append(p: Path, token: str) -> None:
+    """Add one line. A last line without its newline (some editors drop it) is ended
+    first, or the two IDs would run into one."""
+    with p.open("ab+") as fh:
+        flock(fh.fileno())
+        end = fh.seek(0, 2)
+        if end:
+            fh.seek(end - 1)
+        cut = end > 0 and fh.read(1) != b"\n"
+        fh.write(("\n" if cut else "").encode() + f"{_timestamp()}\t{token}\n".encode())
+
+
+def _drop(p: Path, token: str) -> None:
+    """Remove the lines whose ID is ``token`` or a name that begins with it."""
+    try:
+        fh = p.open("r+", encoding="utf-8", errors="surrogateescape", newline="")
+    except FileNotFoundError:
+        return
+    with fh:
+        flock(fh.fileno())
+        lines = fh.read().splitlines(keepends=True)
+        kept = [ln for ln in lines if not _matches(_field(ln), token)]
+        if len(kept) != len(lines):
+            fh.seek(0)
+            fh.write("".join(kept))
+            fh.truncate()
 
 
 def in_success(workdir: Path, token: str) -> bool:
@@ -100,8 +134,7 @@ def mark_success(workdir: Path, token: str) -> None:
             before = p.stat()
         except OSError:
             before = None
-        with p.open("a") as fh:
-            fh.write(f"{_timestamp()}\t{token}\n")
+        _append(p, token)
         if known is not None and before is not None and (known[0], known[1]) == (before.st_mtime_ns, before.st_size):
             st = p.stat()
             _cache[str(p)] = (st.st_mtime_ns, st.st_size, known[2] | _keys(token))
@@ -110,21 +143,38 @@ def mark_success(workdir: Path, token: str) -> None:
     remove_from_fail(workdir, token)
 
 
+def log_success(workdir: Path, token: str) -> None:
+    """List ``token`` in success.log once. When it is there already (another format of the
+    Run was fetched before), a later failed try may still have it in fail.log."""
+    if in_success(workdir, token):
+        remove_from_fail(workdir, token)
+    else:
+        mark_success(workdir, token)
+
+
+def remove_from_success(workdir: Path, token: str) -> None:
+    """Drop the lines of success.log whose ID is ``token`` or a name that begins with it.
+
+    Used when a Run that success.log lists turns out not to be done (its conversion
+    failed): it must not stay listed as a success."""
+    p = Path(workdir) / SUCCESS_LOG
+    token = token.strip()
+    with _lock:
+        if token:
+            _drop(p, token)
+        _cache.pop(str(p), None)
+
+
 def mark_fail(workdir: Path, token: str) -> None:
     """Append ``$(date)\\t$token`` to fail.log."""
-    p = Path(workdir) / FAIL_LOG
-    with p.open("a") as fh:
-        fh.write(f"{_timestamp()}\t{token}\n")
+    with _lock:
+        _append(Path(workdir) / FAIL_LOG, token)
 
 
 def remove_from_fail(workdir: Path, token: str) -> None:
     """Drop the lines of fail.log whose ID is ``token`` or a name that begins with it
     (``token_1.fastq.gz``); other IDs that merely start with the same characters stay."""
-    p = Path(workdir) / FAIL_LOG
-    if not p.exists():
-        return
     token = token.strip()
-    lines = p.read_text(errors="replace").splitlines(keepends=True)
-    kept = [ln for ln in lines if not (token and _matches(_field(ln), token))]
-    if len(kept) != len(lines):
-        p.write_text("".join(kept))
+    if token:
+        with _lock:
+            _drop(Path(workdir) / FAIL_LOG, token)

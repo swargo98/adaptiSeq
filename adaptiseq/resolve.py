@@ -12,13 +12,14 @@ import re
 import subprocess
 from typing import List, Optional
 
-from .accession import _uniq_adjacent
+from .accession import _uniq_adjacent, read_table, rows_with
 from .console import bright_yellow, green
 from .errors import DownloadError, PreflightError
-from .integrity import verify_gsa
-from .logs import in_success, mark_fail, mark_success
+from .integrity import _rm_one, verify_gsa
+from .logs import in_success, mark_success, remove_from_fail
 from .net import USER_AGENT_MOZILLA, wget_capture, wget_spider_size
 from .options import RunContext
+from .outputs import gsa_save_name
 
 # grep patterns from downloadSRA (dots left as "." to mirror grep exactly).
 _RE_SRALINK = re.compile(r"ftp.sra.ebi.ac.uk/vol[0-9]/[sde]rr")
@@ -73,7 +74,8 @@ def gsa_https(link: str) -> str:
 # --- token helpers --------------------------------------------------------------
 
 def _lines_with(text: str, token: str) -> List[str]:
-    return [ln for ln in text.splitlines() if token in ln]
+    """The lines that belong to the ID ``token`` (never those of an ID it begins)."""
+    return rows_with(text, token)
 
 
 def _tokens(lines: List[str]) -> List[str]:
@@ -105,11 +107,12 @@ def _srapath(srr: str) -> str:
 
 # ================================ downloadSRA ===================================
 
-def download_sra(ctx: RunContext, srr: str) -> None:
-    """``downloadSRA``: resolve and fetch one Run."""
+def download_sra(ctx: RunContext, srr: str) -> bool:
+    """``downloadSRA``: resolve and fetch one Run. False when a transfer failed; with
+    ``-k`` nothing else would notice."""
     opts = ctx.options
     reporter = ctx.reporter
-    tsv_text = ctx.metadata_tsv().read_text(errors="replace")
+    tsv_text = read_table(ctx.metadata_tsv())
 
     matched = _lines_with(tsv_text, srr)
     toks = _tokens(matched)
@@ -131,38 +134,22 @@ def download_sra(ctx: RunContext, srr: str) -> None:
         parts = fastq_link.split(";")
         link_num = len(parts)
 
-        if layout == "single" and link_num == 1:
-            link = _first_containing(parts, "fastq.gz")
-            _download_ena_fastq(ctx, link)
-        else:
-            if layout == "single":
-                reporter.info(
-                    f"{bright_yellow('Note')}: {srr} is single-end data, "
-                    "but has multiple links"
-                )
-            if link_num == 2:
-                link1 = _first_containing(parts, "_1.fastq.gz")
-                link2 = _first_containing(parts, "_2.fastq.gz")
-                _download_ena_fastq(ctx, link1)
-                _download_ena_fastq(ctx, link2)
-            elif link_num == 1:
-                reporter.info(
-                    f"{bright_yellow('Note')}: {srr} is paired-end data, "
-                    "but has only one link"
-                )
-                link = _first_containing(parts, ".fastq.gz")
-                _download_ena_fastq(ctx, link)
-            else:
-                # 3+ links (e.g. orphan/barcode reads + _1 + _2). iseq mishandles
-                # this (greps all and feeds wget a multiline URL); adaptiSeq fetches
-                # every .fastq.gz part so the md5 check over all files passes.
-                reporter.info(
-                    f"{bright_yellow('Note')}: {srr} has {link_num} fastq links; "
-                    "downloading all .fastq.gz parts"
-                )
-                for link in [p for p in parts if ".fastq.gz" in p]:
-                    _download_ena_fastq(ctx, link)
-        return
+        if layout == "single" and link_num > 1:
+            reporter.info(
+                f"{bright_yellow('Note')}: {srr} is single-end data, "
+                "but has multiple links"
+            )
+        elif layout == "paired" and link_num == 1:
+            reporter.info(
+                f"{bright_yellow('Note')}: {srr} is paired-end data, "
+                "but has only one link"
+            )
+        elif link_num > 2:
+            reporter.info(
+                f"{bright_yellow('Note')}: {srr} has {link_num} fastq links; "
+                "downloading all .fastq.gz parts"
+            )
+        return all([_download_ena_fastq(ctx, link) for link in _fastq_parts(fastq_link)])
 
     # --- SRA file path ---
     forced_sra = ctx.database == "sra"
@@ -199,7 +186,7 @@ def download_sra(ctx: RunContext, srr: str) -> None:
             )
         size = wget_spider_size(link, ftp=False)
         reporter.info(f"File size: {size}\tDatabase: SRA\tMode: https")
-        ctx.engine.fetch(link, srr)
+        return ctx.engine.fetch(link, srr) is not False
     else:
         if opts.gzip and not opts.fastq:
             reporter.info(
@@ -209,22 +196,22 @@ def download_sra(ctx: RunContext, srr: str) -> None:
         if opts.aspera:
             size = wget_spider_size(f"ftp://{sra_link}", ftp=True)
             reporter.info(f"File size: {size}\tDatabase: ENA\tMode: Aspera")
-            ctx.engine.fetch_aspera(sra_link, "ENA")
+            return ctx.engine.fetch_aspera(sra_link, "ENA") is not False
         elif opts.protocol == "https":
             size = wget_spider_size(f"https://{sra_link}", ftp=False)
             reporter.info(f"File size: {size}\tDatabase: ENA\tMode: https")
-            ctx.engine.fetch(f"https://{sra_link}", srr)
+            return ctx.engine.fetch(f"https://{sra_link}", srr) is not False
         else:
             size = wget_spider_size(f"ftp://{sra_link}", ftp=True)
             reporter.info(f"File size: {size}\tDatabase: ENA\tMode: ftp")
-            ctx.engine.fetch(f"ftp://{sra_link}", srr)
+            return ctx.engine.fetch(f"ftp://{sra_link}", srr) is not False
 
 
-def _first_containing(parts: List[str], needle: str) -> str:
-    for p in parts:
-        if needle in p:
-            return p
-    return ""
+def _fastq_parts(fastq_link: str) -> List[str]:
+    """Every ``.fastq.gz`` of a Run, whatever the parts are called: usually ``_1`` and
+    ``_2`` or one file, but also orphan or barcode reads next to them, or a Run with
+    ``SRR.fastq.gz`` and ``SRR_1.fastq.gz`` only (iSeq then asks for a file with no name)."""
+    return [p for p in fastq_link.split(";") if p.endswith(".fastq.gz")]
 
 
 # --- side-effect-free URL resolution (for the public `resolve()` API) -----------
@@ -236,7 +223,7 @@ def resolve_sra_urls(ctx: RunContext, srr: str) -> List[str]:
     applies the protocol scheme, so callers see exactly what iseq would resolve.
     """
     opts = ctx.options
-    tsv_text = ctx.metadata_tsv().read_text(errors="replace")
+    tsv_text = read_table(ctx.metadata_tsv())
     matched = _lines_with(tsv_text, srr)
     toks = _tokens(matched)
     sra_links = _extract(toks, _RE_SRALINK, exclude="lite")
@@ -248,20 +235,7 @@ def resolve_sra_urls(ctx: RunContext, srr: str) -> List[str]:
     gzip_direct = opts.gzip and fastq_link and ctx.database != "sra" and not opts.fastq
 
     if gzip_direct:
-        layouts = ["paired" if "PAIRED" in ln else "single" for ln in matched]
-        layout = (_uniq_adjacent(layouts) or ["single"])[0]
-        parts = fastq_link.split(";")
-        if layout == "single" and len(parts) == 1:
-            return [scheme + _first_containing(parts, "fastq.gz")]
-        if len(parts) == 2:
-            return [
-                scheme + _first_containing(parts, "_1.fastq.gz"),
-                scheme + _first_containing(parts, "_2.fastq.gz"),
-            ]
-        if len(parts) == 1:
-            return [scheme + _first_containing(parts, ".fastq.gz")]
-        # 3+ links: fetch every .fastq.gz part (orphan/barcode + _1 + _2).
-        return [scheme + p for p in parts if ".fastq.gz" in p]
+        return [scheme + p for p in _fastq_parts(fastq_link)]
 
     if ctx.database == "sra" or not sra_link:
         if opts.no_sra_fallback:
@@ -278,7 +252,7 @@ def resolve_gsa_urls(ctx: RunContext, crr: str) -> List[str]:
     """Return the GSA URL(s) ``download_gsa`` would fetch (Huawei > ftp), no I/O
     other than the read-only browse-page lookup."""
     opts = ctx.options
-    csv_text = ctx.metadata_csv().read_text(errors="replace")
+    csv_text = read_table(ctx.metadata_csv())
     listed = gsa_csv_links(csv_text, crr)
     if listed:
         if opts.aspera or opts.protocol == "ftp":
@@ -299,7 +273,7 @@ def resolve_gsa_urls(ctx: RunContext, crr: str) -> List[str]:
     return ftp
 
 
-def _download_ena_fastq(ctx: RunContext, link: str) -> None:
+def _download_ena_fastq(ctx: RunContext, link: str) -> bool:
     """One ENA ``.fastq.gz`` link: aspera / https / ftp per options (size + fetch)."""
     opts = ctx.options
     reporter = ctx.reporter
@@ -307,15 +281,15 @@ def _download_ena_fastq(ctx: RunContext, link: str) -> None:
     if opts.aspera:
         size = wget_spider_size(f"ftp://{link}", ftp=True)
         reporter.info(f"File size: {size}\tDatabase: ENA\tMode: Aspera")
-        ctx.engine.fetch_aspera(link, "ENA")
+        return ctx.engine.fetch_aspera(link, "ENA") is not False
     elif opts.protocol == "https":
         size = wget_spider_size(f"https://{link}", ftp=False)
         reporter.info(f"File size: {size}\tDatabase: ENA\tMode: https")
-        ctx.engine.fetch(f"https://{link}", save_name)
+        return ctx.engine.fetch(f"https://{link}", save_name) is not False
     else:
         size = wget_spider_size(f"ftp://{link}", ftp=True)
         reporter.info(f"File size: {size}\tDatabase: ENA\tMode: ftp")
-        ctx.engine.fetch(f"ftp://{link}", save_name)
+        return ctx.engine.fetch(f"ftp://{link}", save_name) is not False
 
 
 # ================================ downloadGSA ===================================
@@ -327,7 +301,7 @@ def download_gsa(ctx: RunContext, crr: str) -> None:
     """``downloadGSA``: resolve and fetch all files of one Run."""
     reporter = ctx.reporter
     opts = ctx.options
-    csv_text = ctx.metadata_csv().read_text(errors="replace")
+    csv_text = read_table(ctx.metadata_csv())
 
     cra_matches = _uniq_adjacent(
         [m for ln in _lines_with(csv_text, crr) for m in _RE_CRA.findall(ln)]
@@ -357,6 +331,13 @@ def download_gsa(ctx: RunContext, crr: str) -> None:
     https_links = [l for l in all_links if "https://download.cncb.ac.cn" in l]
     ftp_links = [l for l in all_links if "ftp://download.big.ac.cn" in l]
     huawei_links = [l for l in all_links if "huaweicloud" in l]
+    if not (huawei_links or ftp_links):
+        # Returning quietly here reported a Run that was never fetched as finished.
+        raise DownloadError(
+            f"GSA lists no download link for {crr}",
+            f"The Run may be under controlled access or not public yet: see "
+            f"{GSA_BROWSE_URL.format(cra=cra, crr=crr)}",
+        )
 
     if huawei_links:
         if opts.aspera:
@@ -381,14 +362,22 @@ def _gsa_one(ctx, link, crr, cra, *, mode, ftp, aspera):
 
     reporter = ctx.reporter
     opts = ctx.options
-    save_name = link.rsplit("/", 1)[-1]
+    gsa_name = link.rsplit("/", 1)[-1]
+    save_name = gsa_save_name(ctx.workdir, crr, gsa_name)
+    if save_name != gsa_name:
+        reporter.info(
+            f"{_by('Note')}: another Run in this folder has a file called {gsa_name}, "
+            f"save the one of {crr} as {save_name}"
+        )
 
+    ctx.failed_ids.discard(save_name)      # a new try
     if in_success(ctx.workdir, save_name):
         reporter.info(
             f"{_g('Note')}: {save_name} has been downloaded successfully, please "
             "check success.log for details. If you want to download it again, "
             f"please remove it from success.log (sed -i -E '/[[:space:]]{save_name}([^A-Za-z0-9]|$)/d' success.log)"
         )
+        remove_from_fail(ctx.workdir, save_name)
         return
 
     count = 1
@@ -396,17 +385,27 @@ def _gsa_one(ctx, link, crr, cra, *, mode, ftp, aspera):
         size = wget_spider_size(link, ftp=ftp, user_agent=USER_AGENT_MOZILLA)
         reporter.info(f"File size: {size}\tDatabase: GSA\tMode: {mode}")
         if aspera:
-            ctx.engine.fetch_aspera(link, "GSA")
+            # save_name is passed only when it differs: ascp keeps the remote name
+            extra = {"save_path": save_name} if save_name != gsa_name else {}
+            fetched = ctx.engine.fetch_aspera(link, "GSA", **extra)
         else:
-            ctx.engine.fetch(link, save_name)
+            fetched = ctx.engine.fetch(link, save_name)
 
         if opts.skip_md5:
+            if fetched is False or not ctx.path(save_name).is_file():
+                reporter.info(
+                    bright_red(f"{save_name} could not be downloaded, save {save_name} "
+                               "in fail.log")
+                )
+                ctx.record_failure(save_name)
+                return
+            remove_from_fail(ctx.workdir, save_name)
             reporter.info(
                 f"{_g('Note')}: Skip md5 check for {save_name}, as -k option is used"
             )
             return
 
-        result = verify_gsa(ctx, save_name, cra)
+        result = verify_gsa(ctx, gsa_name, cra, crr, save_name)
         if result is None:
             # md5 unavailable / empty list: CheckFile then record success.
             fpath = ctx.path(save_name)
@@ -449,8 +448,7 @@ def _gsa_one(ctx, link, crr, cra, *, mode, ftp, aspera):
             # A full-size file with the wrong md5 is left alone by a resuming
             # engine, so keeping it would re-check the same bytes (the fix the
             # SRA path got in 0.1.4): drop it so the retry downloads again.
-            if ctx.path(save_name).is_file():
-                ctx.path(save_name).unlink()
+            _rm_one(ctx, save_name)
             count += 1
             continue
         elif count <= 2:
@@ -458,8 +456,7 @@ def _gsa_one(ctx, link, crr, cra, *, mode, ftp, aspera):
                 f"{_by('Note')}: {save_name} validate failed, remove the file and "
                 f"retry {count} times"
             )
-            if ctx.path(save_name).is_file():
-                ctx.path(save_name).unlink()
+            _rm_one(ctx, save_name)
             count += 1
             continue
         else:
@@ -469,6 +466,5 @@ def _gsa_one(ctx, link, crr, cra, *, mode, ftp, aspera):
                     f"save {save_name} in fail.log"
                 )
             )
-            mark_fail(ctx.workdir, save_name)
-            ctx.failed = True
+            ctx.record_failure(save_name)
             return
